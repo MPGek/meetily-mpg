@@ -1,4 +1,6 @@
-use sqlx::{migrate::MigrateDatabase, Result, Sqlite, SqlitePool, Transaction};
+use sha2::{Digest, Sha384};
+use sqlx::migrate::{MigrateDatabase, Migrator};
+use sqlx::{Result, Sqlite, SqlitePool, Transaction};
 use std::fs;
 use std::path::Path;
 use tauri::Manager;
@@ -32,7 +34,9 @@ impl DatabaseManager {
 
         let pool = SqlitePool::connect(tauri_db_path).await?;
 
-        sqlx::migrate!("./migrations").run(&pool).await?;
+        let migrator = sqlx::migrate!("./migrations");
+        repair_line_ending_checksums(&pool, &migrator).await?;
+        migrator.run(&pool).await?;
 
         Ok(DatabaseManager { pool })
     }
@@ -207,5 +211,130 @@ impl DatabaseManager {
         log::info!("Database connection pool closed");
 
         Ok(())
+    }
+}
+
+/// Rewrites recorded checksums that differ from the embedded migration only by
+/// CRLF vs LF: sqlx hashes raw file bytes, so a re-checkout with other line
+/// endings would otherwise fail startup with "previously applied but has been modified".
+async fn repair_line_ending_checksums(pool: &SqlitePool, migrator: &Migrator) -> Result<()> {
+    let has_history: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations')",
+    )
+    .fetch_one(pool)
+    .await?;
+    if !has_history {
+        return Ok(());
+    }
+
+    let applied: Vec<(i64, Vec<u8>)> =
+        sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations")
+            .fetch_all(pool)
+            .await?;
+    for (version, recorded) in applied {
+        let Some(migration) = migrator
+            .iter()
+            .find(|m| m.version == version && !m.migration_type.is_down_migration())
+        else {
+            continue;
+        };
+        if recorded == *migration.checksum {
+            continue;
+        }
+        let lf = migration.sql.replace("\r\n", "\n");
+        let crlf = lf.replace('\n', "\r\n");
+        let line_endings_only = [lf, crlf]
+            .iter()
+            .any(|sql| Sha384::digest(sql.as_bytes()).as_slice() == recorded.as_slice());
+        if line_endings_only {
+            log::warn!(
+                "Migration {} checksum differs only by line endings; updating recorded checksum",
+                version
+            );
+            sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = ?")
+                .bind(&migration.checksum[..])
+                .bind(version)
+                .execute(pool)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::migrate::MigrateError;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    async fn memory_pool() -> SqlitePool {
+        SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap()
+    }
+
+    async fn recorded_checksum(pool: &SqlitePool, version: i64) -> Vec<u8> {
+        sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = ?")
+            .bind(version)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn set_checksum(pool: &SqlitePool, version: i64, checksum: &[u8]) {
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = ?")
+            .bind(checksum)
+            .bind(version)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn repairs_line_ending_only_mismatch() {
+        let pool = memory_pool().await;
+        let migrator = sqlx::migrate!("./migrations");
+        migrator.run(&pool).await.unwrap();
+
+        let m = migrator.iter().next().unwrap();
+        let lf = m.sql.replace("\r\n", "\n");
+        // Record the hash of whichever line-ending form this build did not embed.
+        let other = if m.sql.contains("\r\n") { lf } else { lf.replace('\n', "\r\n") };
+        set_checksum(&pool, m.version, Sha384::digest(other.as_bytes()).as_slice()).await;
+
+        repair_line_ending_checksums(&pool, &migrator).await.unwrap();
+
+        assert_eq!(recorded_checksum(&pool, m.version).await, &m.checksum[..]);
+        migrator.run(&pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn leaves_real_content_change_alone() {
+        let pool = memory_pool().await;
+        let migrator = sqlx::migrate!("./migrations");
+        migrator.run(&pool).await.unwrap();
+
+        let version = migrator.iter().nth(1).unwrap().version;
+        set_checksum(&pool, version, &[0u8; 48]).await;
+
+        repair_line_ending_checksums(&pool, &migrator).await.unwrap();
+
+        assert_eq!(recorded_checksum(&pool, version).await, vec![0u8; 48]);
+        assert!(matches!(
+            migrator.run(&pool).await,
+            Err(MigrateError::VersionMismatch(v)) if v == version
+        ));
+    }
+
+    #[tokio::test]
+    async fn fresh_database_is_a_no_op() {
+        let pool = memory_pool().await;
+        let migrator = sqlx::migrate!("./migrations");
+
+        repair_line_ending_checksums(&pool, &migrator).await.unwrap();
+
+        migrator.run(&pool).await.unwrap();
     }
 }

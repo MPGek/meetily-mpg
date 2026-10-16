@@ -1,0 +1,2 @@
+# sqlx hashes migration bytes; keep them identical on every OS (see openspec tolerate-migration-line-endings)
+frontend/src-tauri/migrations/*.sql text eol=lf
