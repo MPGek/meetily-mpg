@@ -16,6 +16,7 @@ import { Pause, Play } from "lucide-react";
 import { TranscriptSegmentData, LiveTranscriptBlock, LiveBlockPart } from "@/types";
 import { liveAssignmentCalls } from "@/lib/live-speaker-labels";
 import { sourceSideLayout } from "@/lib/source-side-layout";
+import { formatSpeakerId } from "@/lib/transcript-formatting";
 
 export interface VirtualizedTranscriptViewProps {
     /** Transcript segments to display */
@@ -98,16 +99,6 @@ function getSpeakerColor(speaker: string): string {
     const idx = parseInt(speaker.replace("MIC_SPEAKER_", "").replace("SPEAKER_", ""), 10);
     if (isNaN(idx)) return FALLBACK_SPEAKER_COLOR;
     return SPEAKER_COLORS[idx % SPEAKER_COLORS.length];
-}
-
-function formatSpeakerId(speaker: string): string {
-    if (speaker === "SystemAudio") return "System Audio";
-    if (speaker.startsWith("MIC_SPEAKER_")) {
-        const idx = parseInt(speaker.replace("MIC_SPEAKER_", ""), 10);
-        return `Mic Speaker ${idx + 1}`;
-    }
-    const idx = parseInt(speaker.replace("SPEAKER_", ""), 10);
-    return isNaN(idx) ? speaker : `Speaker ${idx + 1}`;
 }
 
 /**

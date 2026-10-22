@@ -50,6 +50,11 @@ const MAX_CHUNK_ATTEMPTS: usize = 2;
 const ENGLISH_BASE_SUMMARY_INSTRUCTION: &str =
     "**Write the summary/report in English regardless of transcript language; non-English prose is invalid.**";
 
+/// Explains the speaker labels the frontend puts on transcript turns
+/// (speaker-labeled-transcript-text). Uncertainty must come out as prose so the
+/// translation stage keeps it.
+const SPEAKER_LABEL_LEGEND: &str = "Transcript lines look like `[MM:SS] Label: text`. `Me` is the recording owner; refer to them as \"Me\". `[mic]` after a name marks a speaker on the owner's side: the owner or someone in the same room. A label ending in `(?)` is an automatic voice-match guess and may be wrong: when the content contradicts such a label (for example, the speaker is addressed by that same name), trust the content. Attribute statements, decisions and action items from a `(?)` speaker as uncertain in plain words (for example, \"probably Boris\"), or describe the speaker without a name; never copy the `(?)` marker into the output.";
+
 fn resolve_cached_english<'a>(
     cached: Option<&'a str>,
     summary_language: Option<&str>,
@@ -175,13 +180,13 @@ fn translation_system_prompt(target_language: &str) -> String {
 
 fn build_chunk_summary_user_prompt(chunk: &str) -> String {
     format!(
-        "{ENGLISH_BASE_SUMMARY_INSTRUCTION}\n\nProvide a concise but comprehensive summary of the following transcript chunk. Capture all key points, decisions, action items, and mentioned individuals.\n\n<transcript_chunk>\n{chunk}\n</transcript_chunk>"
+        "{ENGLISH_BASE_SUMMARY_INSTRUCTION}\n\n{SPEAKER_LABEL_LEGEND}\n\nProvide a concise but comprehensive summary of the following transcript chunk. Capture all key points, decisions, action items, and mentioned individuals.\n\n<transcript_chunk>\n{chunk}\n</transcript_chunk>"
     )
 }
 
 fn build_combine_summary_user_prompt(combined_text: &str) -> String {
     format!(
-        "{ENGLISH_BASE_SUMMARY_INSTRUCTION}\n\nThe following are consecutive summaries of a meeting. Combine them into a single, coherent, and detailed narrative summary that retains all important details, organized logically.\n\n<summaries>\n{combined_text}\n</summaries>"
+        "{ENGLISH_BASE_SUMMARY_INSTRUCTION}\n\nThe following are consecutive summaries of a meeting. Combine them into a single, coherent, and detailed narrative summary that retains all important details, organized logically. Keep any wording that marks a speaker attribution as uncertain (for example, \"probably Boris\").\n\n<summaries>\n{combined_text}\n</summaries>"
     )
 }
 
@@ -200,6 +205,7 @@ fn build_final_report_system_prompt(
 5. If a section has no relevant info, write "None noted in this section."
 6. Output **only** the completed Markdown report.
 7. If unsure about something, omit it.
+8. {SPEAKER_LABEL_LEGEND}
 
 **SECTION-SPECIFIC INSTRUCTIONS:**
 {section_instructions}
@@ -262,13 +268,17 @@ pub fn chunk_text(text: &str, chunk_size_tokens: usize, overlap_tokens: usize) -
         let start_byte: usize = chars[..start_char].iter().map(|c| c.len_utf8()).sum();
         let mut end_byte: usize = chars[..end_char].iter().map(|c| c.len_utf8()).sum();
 
-        // Try to break at sentence or word boundary for cleaner chunks
+        // Try to break at a line (speaker turn), sentence or word boundary for cleaner chunks
         if end_char < total_chars {
             let slice = &text[start_byte..end_byte];
+            let line_boundary = slice.rfind('\n').map(|index| index + 1);
             let sentence_boundary = slice.rfind(". ").map(|index| index + 2);
             let word_boundary = slice.rfind(' ').map(|index| index + 1);
-            let boundary = sentence_boundary
+            let boundary = line_boundary
                 .filter(|end| slice[..*end].chars().count() > overlap_chars)
+                .or_else(|| {
+                    sentence_boundary.filter(|end| slice[..*end].chars().count() > overlap_chars)
+                })
                 .or_else(|| {
                     word_boundary.filter(|end| slice[..*end].chars().count() > overlap_chars)
                 });
@@ -882,6 +892,26 @@ mod tests {
             search_from = start + 1;
         }
         assert_eq!(covered_end, text.len(), "tail of the text was not chunked");
+    }
+
+    #[test]
+    fn chunk_text_prefers_line_break_over_sentence_boundary() {
+        // 20 tokens = 58 chars: the window holds the first turn's ". " and its "\n".
+        let text = "[00:01] Me: one. two three\n[00:09] Anna: four five six seven eight nine ten eleven twelve";
+
+        let chunks = chunk_text(text, 20, 0);
+
+        assert_eq!(chunks[0], "[00:01] Me: one. two three\n");
+        assert!(chunks[1].starts_with("[00:09] Anna:"), "{chunks:?}");
+    }
+
+    #[test]
+    fn chunk_and_final_report_prompts_explain_speaker_labels() {
+        assert!(SPEAKER_LABEL_LEGEND.contains("`[mic]`"));
+        assert!(build_chunk_summary_user_prompt("[00:01] Me: hi").contains(SPEAKER_LABEL_LEGEND));
+        assert!(build_final_report_system_prompt("Fill the section", "# <Add Title here>")
+            .contains(SPEAKER_LABEL_LEGEND));
+        assert!(build_combine_summary_user_prompt("a").contains("probably Boris"));
     }
 
     #[test]

@@ -6,6 +6,7 @@ import { builtinAiGetModelInfo, builtinAiIsModelReady, getOllamaModels } from '@
 import { openExternalUrl } from '@/lib/ipc/settings';
 import { cancelSummary, getSummary, processTranscript, type SummaryStatusResponse } from '@/lib/ipc/summary';
 import { getMeetingTranscripts } from '@/lib/ipc/transcript';
+import { formatTranscriptForClipboard } from '@/lib/transcript-formatting';
 import { toast } from 'sonner';
 import Analytics from '@/lib/analytics';
 import { isOllamaNotInstalledError } from '@/lib/utils';
@@ -549,20 +550,8 @@ export function useSummaryGeneration({
   }, []);
 
   const buildSummaryTranscriptPayload = useCallback((allTranscripts: Transcript[]) => {
-    const formatTime = (seconds: number | undefined, fallbackTimestamp: string): string => {
-      if (seconds === undefined) {
-        return fallbackTimestamp;
-      }
-      const totalSecs = Math.floor(seconds);
-      const mins = Math.floor(totalSecs / 60);
-      const secs = totalSecs % 60;
-      return `[${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}]`;
-    };
-
     return {
-      transcriptText: allTranscripts
-        .map(t => `${formatTime(t.audio_start_time, t.timestamp)} ${t.text}`)
-        .join('\n'),
+      transcriptText: formatTranscriptForClipboard(allTranscripts),
       transcriptTexts: allTranscripts.map(t => t.text),
     };
   }, []);
