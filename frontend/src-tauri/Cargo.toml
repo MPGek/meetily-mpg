@@ -213,6 +213,15 @@ whisper-rs = { version = "0.16.0", features = ["raw-api", "metal", "coreml"] }
 [target.'cfg(target_os = "windows")'.dependencies]
 whisper-rs = { version = "0.16.0", features = ["raw-api"] }
 futures-channel = "0.3.31"
+# Teams call window observation (teams-ui-speaker-names): UI Automation only.
+# 0.61 is already in the lock file transitively.
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+] }
 
 # Linux-specific dependencies
 # Default: CPU-only build (no BLAS)

@@ -7,6 +7,7 @@ import { Label } from "./ui/label";
 import { recordingService } from "@/services/recordingService";
 import { WordAlignmentSettings } from "./WordAlignmentSettings";
 import { CheckCircle, AlertCircle } from "lucide-react";
+import { usePlatform } from "@/hooks/usePlatform";
 import type { DiarizationMode } from "@/lib/diarization";
 import {
   loadClusteringSettings,
@@ -105,6 +106,11 @@ export function DiarizationSettings() {
   const [finalRelabelAll, setFinalRelabelAll] = useState<boolean>(() =>
     loadClusteringSettings().finalRelabelAll ?? false
   );
+  // Opt-in, Windows only; unset means off.
+  const [teamsSpeakerNames, setTeamsSpeakerNames] = useState<boolean>(() =>
+    loadClusteringSettings().teamsSpeakerNames ?? false
+  );
+  const platform = usePlatform();
 
   const mountedRef = useRef(false);
 
@@ -328,6 +334,32 @@ export function DiarizationSettings() {
           }}
         />
       </div>
+
+      {/* Teams speaker names (teams-ui-speaker-names), opt-in, Windows only */}
+      {platform === "windows" && (
+        <div className="flex items-center justify-between">
+          <div>
+            <Label className="text-sm font-medium text-gray-900">
+              Name speakers from Microsoft Teams
+            </Label>
+            <p className="text-xs text-gray-500">
+              While recording, reads from the Teams call window (through Windows accessibility, also
+              when Teams is minimised) whose tile is marked as speaking, and uses that name for the
+              meeting&apos;s audio. Only names and times are kept; nothing is captured from the
+              screen. Takes effect at the next recording.
+            </p>
+          </div>
+          <Switch
+            checked={teamsSpeakerNames}
+            disabled={!enabled || diarizationMode === "off"}
+            onCheckedChange={(checked) => {
+              setTeamsSpeakerNames(checked);
+              saveClusteringSettings({ teamsSpeakerNames: checked });
+              syncClusteringSettingsToBackend();
+            }}
+          />
+        </div>
+      )}
 
       {/* Enhanced model set - read-only, bundled at build time */}
       <div className="p-4 border rounded-lg bg-gray-50">

@@ -415,6 +415,8 @@ export interface SetDiarizationClusteringSettingsArgs {
   clusterer?: string | null;
   finalReclusterEnabled?: boolean | null;
   finalRelabelAll?: boolean | null;
+  /** Observe the Teams call window during recordings (Windows only). */
+  teamsSpeakerNames?: boolean | null;
 }
 
 export async function setDiarizationClusteringSettings(

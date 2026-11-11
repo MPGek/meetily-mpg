@@ -4024,6 +4024,7 @@ dependencies = [
  "whatlang",
  "which",
  "whisper-rs",
+ "windows 0.61.3",
  "wiremock",
  "xz2",
  "zip 2.4.2",

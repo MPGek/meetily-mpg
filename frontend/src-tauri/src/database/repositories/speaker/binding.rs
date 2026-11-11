@@ -72,8 +72,9 @@ impl SpeakerRepository {
         Ok(())
     }
 
-    /// Auto-assign a cluster to a speaker only when it is not already
-    /// user-bound. Re-matching uses this to preserve manual bindings.
+    /// Auto-assign a cluster to a speaker only when it is not already bound by
+    /// the user or by Teams attribution (both outrank a voiceprint match).
+    /// Re-matching uses this to preserve those bindings.
     /// Returns true when a binding was set.
     pub async fn set_auto_binding_if_unbound(
         pool: &SqlitePool,
@@ -86,11 +87,11 @@ impl SpeakerRepository {
             "INSERT INTO meeting_speakers (meeting_id, cluster_label, speaker_id, matched_by, match_score)
              VALUES (?, ?, ?, 'auto', ?)
              ON CONFLICT(meeting_id, cluster_label) DO UPDATE SET
-                 speaker_id = CASE WHEN meeting_speakers.matched_by = 'user'
+                 speaker_id = CASE WHEN meeting_speakers.matched_by IN ('user', 'teams')
                                    THEN meeting_speakers.speaker_id ELSE excluded.speaker_id END,
-                 matched_by = CASE WHEN meeting_speakers.matched_by = 'user'
+                 matched_by = CASE WHEN meeting_speakers.matched_by IN ('user', 'teams')
                                    THEN meeting_speakers.matched_by ELSE 'auto' END,
-                 match_score = CASE WHEN meeting_speakers.matched_by = 'user'
+                 match_score = CASE WHEN meeting_speakers.matched_by IN ('user', 'teams')
                                     THEN meeting_speakers.match_score ELSE excluded.match_score END",
         )
         .bind(meeting_id)

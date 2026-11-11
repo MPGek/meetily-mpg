@@ -390,6 +390,9 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     crate::audio::telemetry::clear_asr();
     crate::audio::telemetry::clear_alignment();
 
+    // Teams observation needs a live session and the system channel it names.
+    let observe_teams = online_mode.is_online() && system_device.is_some();
+
     // The live diarization session owns its own state, models and drain task;
     // the engine hands back the sender the pipeline feeds (None when off).
     let live_chunk_sender = DiarizationEngine::start_live_session(
@@ -427,6 +430,16 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     // The session's device events go to its recovery processor.
     let device_events = manager.take_device_event_receiver();
     let session = manager.get_state().clone();
+
+    // Started only now that recording time 0 exists, and clocked by the same
+    // state transcript times come from (teams-ui-speaker-names D1). The engine
+    // checks the opt-in setting.
+    if observe_teams {
+        let clock_state = session.clone();
+        DiarizationEngine::start_teams_observer(std::sync::Arc::new(move || {
+            clock_state.get_recording_duration().unwrap_or(0.0)
+        }));
+    }
 
     // Store the manager globally to keep it alive
     {

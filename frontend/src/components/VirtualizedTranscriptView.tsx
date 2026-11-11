@@ -116,6 +116,8 @@ function formatSpeakerDisplay(
         const pct = matchScore !== undefined ? `${Math.round(matchScore * 100)}%` : '';
         return `${baseName} (auto)${pct ? ` ${pct}` : ''}`;
     }
+    // Named from the Teams call window (teams-ui-speaker-names).
+    if (matchedBy === 'teams') return `${baseName} (Teams)`;
     return baseName;
 }
 

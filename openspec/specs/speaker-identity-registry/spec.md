@@ -36,11 +36,15 @@ When persisting exemplar embeddings for a meeting cluster, the system SHALL scop
 - **THEN** re-persisting one channel's cache SHALL NOT affect the other channel's cache rows
 
 ### Requirement: Per-meeting cluster-to-person mapping
-The system SHALL record the link between a meeting's speaker cluster label and a registry speaker in a `meeting_speakers` table (meeting_id, cluster_label, speaker_id, centroid, `matched_by` ('auto' or 'user'), match score). This table SHALL be the source of truth for speaker identity within a meeting; legacy `speaker_names` JSON and `transcripts.speaker_label` SHALL be retained only as display fallback and SHALL NOT be written by new flows.
+The system SHALL record the link between a meeting's speaker cluster label and a registry speaker in a `meeting_speakers` table (meeting_id, cluster_label, speaker_id, centroid, `matched_by` ('auto', 'teams' or 'user'), match score). This table SHALL be the source of truth for speaker identity within a meeting; legacy `speaker_names` JSON and `transcripts.speaker_label` SHALL be retained only as display fallback and SHALL NOT be written by new flows. Voiceprint recognition SHALL NOT overwrite a `'teams'` or `'user'` binding, and Teams attribution SHALL NOT overwrite a `'user'` binding.
 
 #### Scenario: User binding wins over auto-match
 - **WHEN** a cluster has `matched_by='user'` binding and recognition re-runs (e.g., after the expected-speaker list changes)
 - **THEN** the system SHALL NOT overwrite the user's binding
+
+#### Scenario: Teams binding wins over voiceprint recognition
+- **WHEN** a cluster has `matched_by='teams'` binding and voiceprint recognition re-runs
+- **THEN** the system SHALL NOT overwrite the Teams binding
 
 ### Requirement: Speaker enrollment on assignment
 When a user links a meeting cluster to a registry speaker (existing or newly created) with cluster-wide scope — including the "apply to all blocks of this speaker" option — the system SHALL enroll that cluster's cached exemplar embeddings as prototypes of the speaker by reparenting the best rows (longest duration first, capped at K=8 per enrollment). When a user assigns a speaker to a single transcript block (live or offline), the system SHALL enroll only the embeddings whose time windows overlap that block and whose capture channel matches the block's channel, capped at K=8; it SHALL NOT enroll cluster exemplars outside the block's time window. Every enrolled prototype row SHALL carry full provenance: `meeting_id`, `cluster_label`, `audio_start_time`, and `audio_end_time` of the source audio, so the prototype is playable and navigable in the Voiceprint Browser. Enrollment seeding SHALL be keyed by the underlying pipeline speaker identity and capture channel — embeddings from microphone and system channels SHALL never be mixed into the same seed set. Per-person prototype count SHALL be capped (64), pruning lowest-quality rows.
@@ -156,7 +160,7 @@ Because cluster centroids are cached in `meeting_speakers` and per-cluster exemp
 - **THEN** both SHALL survive re-match unchanged, regardless of what the refreshed row-level matches say
 
 ### Requirement: Speaker display name resolution
-Transcript queries SHALL resolve each transcript's display name by first checking the transcript's per-block speaker override (if any), then the transcript's own row-level automatic match (if any), then joining its meeting's `meeting_speakers` mapping to `speakers`, and finally falling back to legacy `transcripts.speaker_label` and then to the formatted cluster label. A row-level automatic match SHALL NOT take precedence over a per-block user override, nor over a cluster binding the user made (`matched_by='user'`). The cluster label SHALL remain stored on the transcript row unchanged. Transcript queries SHALL also return the provenance of the resolved name (user-assigned, auto-matched, or fallback) and, for auto-matched names, the match score of the level that resolved the name.
+Transcript queries SHALL resolve each transcript's display name in this order: the per-block speaker override; a cluster binding the user made (`matched_by='user'`); the row's Teams row-level match; a Teams cluster binding (`matched_by='teams'`); the row's voiceprint row-level match; a voiceprint cluster binding (`matched_by='auto'`); legacy `transcripts.speaker_label`; the formatted cluster label. The cluster label SHALL stay stored on the row unchanged. Queries SHALL also return the provenance of the resolved name (user-assigned, Teams-attributed, auto-matched, or fallback) and, for Teams-attributed and auto-matched names, the score of the level that resolved it.
 
 #### Scenario: Joined name displayed
 - **WHEN** a transcript's cluster is linked to registry speaker Alice via `meeting_speakers`
@@ -189,6 +193,18 @@ Transcript queries SHALL resolve each transcript's display name by first checkin
 #### Scenario: User-assigned name carries user provenance
 - **WHEN** a transcript's display name resolves through a `meeting_speakers` row with `matched_by='user'`
 - **THEN** transcript queries SHALL return the name together with 'user' provenance and no score
+
+#### Scenario: Teams row match outranks voiceprint evidence
+- **WHEN** a transcript has a Teams row-level match to Ivan, a voiceprint row-level match to Alex, and its cluster is auto-linked to Greg
+- **THEN** transcript queries SHALL return "Ivan" with Teams provenance
+
+#### Scenario: Teams cluster binding outranks a voiceprint row match
+- **WHEN** a transcript has no Teams row-level match, a voiceprint row-level match to Alex, and its cluster is bound to Ivan with `matched_by='teams'` and score 0.94
+- **THEN** transcript queries SHALL return "Ivan" with Teams provenance and the 0.94 score
+
+#### Scenario: User decisions outrank Teams
+- **WHEN** a transcript has a Teams row-level match to Ivan and either a per-block override to Bob or a user-bound cluster to Bob
+- **THEN** transcript queries SHALL return "Bob" with user provenance
 
 ### Requirement: Per-block speaker override
 The system SHALL allow relabeling a single transcript block to a registry speaker (existing or newly created) without affecting the rest of its cluster. Block-level assignment SHALL store a per-transcript override that takes precedence over the cluster mapping at display time, SHALL NOT modify `meeting_speakers`, and SHALL NOT enroll the cluster's exemplars wholesale; it SHALL enroll only the embeddings overlapping the block's time window on the block's channel, per "Speaker enrollment on assignment". Auto-recognition and re-match SHALL NOT overwrite block overrides.

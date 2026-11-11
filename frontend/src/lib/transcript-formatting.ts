@@ -50,7 +50,8 @@ function speakerLabel(t: Transcript, sharedMic: boolean): string | undefined {
   const isMic = t.source_device === 'Microphone';
   const name =
     t.speaker_label && t.speaker_matched_by === 'user' ? t.speaker_label
-    : t.speaker_label && t.speaker_matched_by === 'auto' ? `${t.speaker_label} (?)`
+    : t.speaker_label && (t.speaker_matched_by === 'auto' || t.speaker_matched_by === 'teams')
+      ? `${t.speaker_label} (?)`
     : undefined;
   if (name) return isMic ? `${name} [mic]` : name;
   if (isMic) return sharedMic ? 'Me (?)' : 'Me';

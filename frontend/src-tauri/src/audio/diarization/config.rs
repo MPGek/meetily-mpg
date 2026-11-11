@@ -54,6 +54,13 @@ pub const DEFAULT_FINAL_RECLUSTER_THRESHOLD: f32 = 0.75;
 /// label improved, so it is opt-in.
 pub const DEFAULT_FINAL_RELABEL_ALL: bool = false;
 
+/// How long the Teams speaking indicator follows the audio it marks
+/// (teams-ui-speaker-names D5): transcript windows are compared against the
+/// Teams activity this much later. The pixel outline lagged by ~1.0 s
+/// (2026-11-10) and the UIA class leads the outline by ~1 s (2026-11-11), so
+/// the class is taken as simultaneous with the audio until task 7.1 measures it.
+pub const TEAMS_DISPLAY_LAG_S: f64 = 0.0;
+
 /// Pipeline's clustering-backend maximum speaker count (`u8` local labels).
 pub(crate) const MAX_CLUSTERERS: usize = 255;
 
@@ -328,6 +335,20 @@ pub fn set_clustering_overrides(
     );
 }
 
+/// Opt-in Teams call observation (teams-ui-speaker-names D11): 0 = unset
+/// (off), 1 = off, 2 = on. Read once at each recording start.
+static TEAMS_SPEAKER_NAMES_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn set_teams_speaker_names(enabled: Option<bool>) {
+    store_tri_state(&TEAMS_SPEAKER_NAMES_OVERRIDE, enabled);
+}
+
+/// Whether a recording starting now observes the Teams call window. Always
+/// false off Windows.
+pub(crate) fn teams_speaker_names_enabled() -> bool {
+    cfg!(target_os = "windows") && tri_state(&TEAMS_SPEAKER_NAMES_OVERRIDE).unwrap_or(false)
+}
+
 pub(crate) const DIARIZATION_SAMPLE_RATE: u32 = 16000;
 
 /// Fixed chunk duration for offline diarization (seconds). Diarization always
@@ -337,6 +358,17 @@ pub(crate) const DIARIZATION_CHUNK_DURATION_SECS: f32 = 600.0;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn teams_speaker_names_is_off_unless_turned_on() {
+        set_teams_speaker_names(None);
+        assert!(!teams_speaker_names_enabled(), "unset means off");
+        set_teams_speaker_names(Some(false));
+        assert!(!teams_speaker_names_enabled());
+        set_teams_speaker_names(Some(true));
+        assert_eq!(teams_speaker_names_enabled(), cfg!(target_os = "windows"), "Windows only");
+        set_teams_speaker_names(None);
+    }
 
     #[test]
     fn diarization_config_uses_fixed_profile() {

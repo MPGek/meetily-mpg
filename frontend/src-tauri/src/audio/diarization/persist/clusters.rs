@@ -334,6 +334,10 @@ pub(crate) async fn refresh_transcript_row_matches(
         saw_system_audio,
     )
     .await?;
+    // Re-match and the offline pass both come through here, and both must
+    // re-derive Teams names for the current rows and clusters
+    // (teams-ui-speaker-names D7). No-op without stored activity.
+    super::teams::attribute_from_teams_logged(pool, meeting_id).await;
     Ok((cleared, recomputed))
 }
 

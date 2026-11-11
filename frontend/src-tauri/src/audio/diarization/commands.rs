@@ -202,9 +202,10 @@ pub async fn rematch_meeting_speakers<R: Runtime>(
             &prototypes,
             threshold,
         ) {
-            // Skip user-bound clusters: their binding always wins.
+            // Skip user- and Teams-bound clusters: both outrank a voiceprint
+            // match (teams-ui-speaker-names D8).
             if let Some((_, by)) = existing.get(c.cluster_label.as_str()) {
-                if *by == Some("user") {
+                if matches!(*by, Some("user") | Some("teams")) {
                     continue;
                 }
             }
@@ -261,7 +262,9 @@ pub async fn set_diarization_clustering_settings(
     clusterer: Option<String>,
     final_recluster_enabled: Option<bool>,
     final_relabel_all: Option<bool>,
+    teams_speaker_names: Option<bool>,
 ) -> Result<(), String> {
+    super::config::set_teams_speaker_names(teams_speaker_names);
     let kind = match clusterer.as_deref() {
         None => None,
         Some(raw) => Some(ClustererKindSetting::parse(raw).ok_or_else(|| {

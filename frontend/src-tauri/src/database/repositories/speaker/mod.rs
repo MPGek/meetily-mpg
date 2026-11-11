@@ -9,6 +9,7 @@ mod enrollment;
 mod merge;
 mod overrides;
 mod stats;
+mod teams;
 #[cfg(test)]
 mod test_support;
 mod voiceprints;
@@ -17,6 +18,7 @@ pub use binding::*;
 pub use enrollment::*;
 pub use merge::*;
 pub use stats::*;
+pub use teams::*;
 pub use voiceprints::*;
 
 /// Model tag identifying the extractor that produced stored embeddings.

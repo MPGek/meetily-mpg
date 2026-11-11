@@ -230,11 +230,17 @@ impl SpeakerRepository {
         transcript_id: &str,
     ) -> Result<Option<String>, SqlxError> {
         sqlx::query_scalar(
-            "SELECT COALESCE(so.name, s.name, t.speaker_label)
+            // Same order as TRANSCRIPT_DISPLAY_SELECT (design D8).
+            "SELECT COALESCE(so.name, CASE WHEN ms.matched_by = 'user' THEN s.name END, st.name,
+                             CASE WHEN ms.matched_by = 'teams' THEN s.name END,
+                             CASE WHEN ms.matched_by = 'user' THEN NULL ELSE sa.name END,
+                             s.name, t.speaker_label)
              FROM transcripts t
              LEFT JOIN speakers so ON so.id = t.speaker_override_id
              LEFT JOIN meeting_speakers ms ON ms.meeting_id = t.meeting_id AND ms.cluster_label = t.speaker
              LEFT JOIN speakers s ON s.id = ms.speaker_id
+             LEFT JOIN speakers st ON st.id = t.speaker_teams_id
+             LEFT JOIN speakers sa ON sa.id = t.speaker_auto_id
              WHERE t.id = ?",
         )
         .bind(transcript_id)

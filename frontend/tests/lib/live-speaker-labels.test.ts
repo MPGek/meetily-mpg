@@ -147,6 +147,23 @@ describe("rematchTranscripts freeze", () => {
     expect(out[1].speaker_label).toBe("Artsiom");
   });
 
+  // teams-ui-speaker-names 6.2
+  test("a pinned label beats a later Teams-named turn", () => {
+    const pinned = transcript({ id: "T", audio_start_time: 0, audio_end_time: 3, speaker: "SPEAKER_30", speaker_label: "Greg", speaker_matched_by: "user" });
+    const turns = [turn({ start_time: 0, end_time: 3, speaker: "SPEAKER_30", display_name: "Ivan", matched_by: "teams", match_score: 0.94 })];
+    const out = rematchTranscripts([pinned], turns, new Map([["T", { cluster: "SPEAKER_30", name: "Greg" }]]));
+    expect(out[0].speaker_label).toBe("Greg");
+    expect(out[0].speaker_matched_by).toBe("user");
+  });
+
+  test("a Teams-named turn replaces an auto name on an unpinned row", () => {
+    const row = transcript({ id: "U", audio_start_time: 0, audio_end_time: 3, speaker: "SPEAKER_30", speaker_label: "Alex", speaker_matched_by: "auto" });
+    const turns = [turn({ start_time: 0, end_time: 3, speaker: "SPEAKER_30", display_name: "Ivan", matched_by: "teams", match_score: 0.94 })];
+    const out = rematchTranscripts([row], turns, new Map());
+    expect(out[0].speaker_label).toBe("Ivan");
+    expect(out[0].speaker_matched_by).toBe("teams");
+  });
+
   test("a frozen row keeps its label when new rows arrive", () => {
     const turns = [turn({ start_time: 0, end_time: 10, speaker: "SPEAKER_04", display_name: "Bob", matched_by: "auto" })];
     const pinned = transcript({ id: "T", audio_start_time: 0, audio_end_time: 3, speaker: "SPEAKER_01", speaker_label: "Alice", speaker_matched_by: "user" });

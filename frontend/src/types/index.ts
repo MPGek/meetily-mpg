@@ -19,7 +19,7 @@ export interface Transcript {
   source_device?: string;    // "Microphone" or "System"
   speaker?: string;          // Speaker ID from diarization
   speaker_label?: string;    // User-assigned speaker name
-  speaker_matched_by?: string; // 'user' | 'auto' | 'fallback'
+  speaker_matched_by?: string; // 'user' | 'teams' | 'auto' | 'fallback'
   speaker_match_score?: number; // cosine similarity 0..1 for auto-matched
   tokens?: TranscriptToken[]; // Word-level timestamps for token diarization
 }
@@ -128,7 +128,7 @@ export interface TranscriptSegmentData {
   source_device?: string; // "Microphone" or "System"
   speaker?: string;       // Speaker ID from diarization
   speaker_label?: string; // User-assigned speaker name
-  speaker_matched_by?: string; // 'user' | 'auto' | 'fallback'
+  speaker_matched_by?: string; // 'user' | 'teams' | 'auto' | 'fallback'
   speaker_match_score?: number; // cosine similarity 0..1
   // Live word-level diarization: display sub-rows for a split block
   // (live-word-level-diarization). Present only while recording.
@@ -146,7 +146,7 @@ export interface LiveTranscriptBlock {
   text: string;
   speaker: string; // raw cluster label (drives color/identity)
   display_name?: string; // recognized/bound name to show instead of the label
-  matched_by?: string; // 'user' | 'auto'
+  matched_by?: string; // 'user' | 'teams' | 'auto'
   match_score?: number;
   // Frontend-only: the adjacent same-speaker sub-rows this row was merged
   // from, so an edit can reach every constituent cluster over its own window.

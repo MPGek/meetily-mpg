@@ -55,9 +55,23 @@ pub(crate) struct OnlineSessionData {
     pub mic_embeddings: Vec<(f32, f32, Vec<f32>)>,
     /// Raw timestamped system-channel chunk embeddings.
     pub sys_embeddings: Vec<(f32, f32, Vec<f32>)>,
+    /// Teams call activity observed during the session (teams-ui-speaker-names);
+    /// empty when observation was off or saw nothing.
+    pub teams_activity: Vec<crate::database::repositories::speaker::TeamsActivityRow>,
 }
 
 pub(crate) static ONLINE_SESSION_DATA: Mutex<Option<OnlineSessionData>> = Mutex::new(None);
+
+// Teams call observer of the running recording (teams-ui-speaker-names D1).
+static ONLINE_TEAMS_OBSERVER: Mutex<Option<crate::audio::meeting_ui::teams::observer::TeamsObserver>> =
+    Mutex::new(None);
+
+/// The running session's Teams activity, for live turn naming. Non-blocking:
+/// None while no observer runs or the slot is momentarily busy.
+pub(crate) fn live_teams_activity(
+) -> Option<Arc<Mutex<crate::audio::meeting_ui::teams::activity::TeamsActivity>>> {
+    ONLINE_TEAMS_OBSERVER.try_lock().ok()?.as_ref().map(|o| o.activity())
+}
 
 // Expected speaker IDs passed at recording start, stored so stop_recording
 // can include them in the session data for finalize_online_session.
@@ -274,6 +288,39 @@ impl DiarizationEngine {
 }
 
 impl DiarizationEngine {
+    /// Start observing the Teams call window for this recording when the
+    /// opt-in setting is on (teams-ui-speaker-names). `clock` returns
+    /// recording-relative seconds, the same clock transcript times use.
+    /// Called after the recording started, for a live-diarized session with a
+    /// system device.
+    pub fn start_teams_observer(clock: crate::audio::meeting_ui::teams::observer::Clock) {
+        if !super::config::teams_speaker_names_enabled() {
+            crate::audio::meeting_ui::teams::observer::session_log(
+                "Recording started: Teams speaker names are off in settings",
+            );
+            return;
+        }
+        let previous = ONLINE_TEAMS_OBSERVER
+            .lock_or_recover()
+            .replace(crate::audio::meeting_ui::teams::observer::TeamsObserver::start(clock));
+        if let Some(stale) = previous {
+            let _ = stale.stop();
+        }
+    }
+
+    /// Stop the Teams observer, if one runs, and return its activity
+    /// intervals.
+    fn stop_teams_observer() -> Vec<crate::database::repositories::speaker::TeamsActivityRow> {
+        let Some(observer) = ONLINE_TEAMS_OBSERVER.lock_or_recover().take() else {
+            return Vec::new();
+        };
+        let activity = observer.stop();
+        let rows = activity.lock_or_recover().rows();
+        rows
+    }
+}
+
+impl DiarizationEngine {
     /// Finish a live session at recording stop: join the drain task, run the
     /// stop-time token repair against the saved meeting audio, and produce the
     /// per-transcript speaker assignments. The cluster embeddings and live
@@ -304,6 +351,9 @@ impl DiarizationEngine {
         // (online-diarization-telemetry). The caller clears the pipeline, ASR
         // and alignment telemetry it owns.
         clear_stats();
+
+        // The recording is over, so is the Teams observation.
+        let teams_activity = Self::stop_teams_observer();
 
         if let Some(task_handle) = online_task {
             info!("⏳ Finalizing online diarization...");
@@ -388,6 +438,7 @@ impl DiarizationEngine {
                                 },
                                 live_bindings,
                                 expected_speaker_ids: stored_expected,
+                                teams_activity,
                             });
                         }
                         Some(assignments)
@@ -534,6 +585,19 @@ impl DiarizationEngine {
             session_data.cluster_embeddings.saw_system_audio,
         )
         .await?;
+
+        // Teams names (teams-ui-speaker-names D7): store the observed activity,
+        // then name system rows and clusters from it. Before the user's live
+        // bindings and overrides below, so their decisions land last.
+        if !session_data.teams_activity.is_empty() {
+            match SpeakerRepository::write_teams_activity(pool, &meeting_id, &session_data.teams_activity).await {
+                Ok(()) => super::persist::teams::attribute_from_teams_logged(pool, &meeting_id).await,
+                Err(e) => crate::audio::meeting_ui::teams::observer::session_log(&format!(
+                    "Failed to store Teams activity for {}: {}",
+                    meeting_id, e
+                )),
+            }
+        }
 
         // Enroll session embeddings for user-assigned clusters (best-8 reparenting,
         // per-person cap). This covers live renames and post-stop manual bindings.
@@ -935,6 +999,72 @@ mod tests {
             .await
             .expect("run migrations");
         pool
+    }
+
+    /// teams-ui-speaker-names 5.1: persisting a session stores its Teams
+    /// activity and names system rows from it, while a cluster the user bound
+    /// live keeps the user's name. One test, because both halves go through
+    /// the process-wide session slot.
+    #[tokio::test]
+    async fn persist_session_applies_teams_below_live_user_bindings() {
+        use crate::database::repositories::speaker::{TeamsActivityKind, TeamsActivityRow};
+        let lag = super::super::config::TEAMS_DISPLAY_LAG_S;
+        let pool = setup_pool().await;
+        for (m, cluster) in [("m-teams", "SPEAKER_30"), ("m-user", "SPEAKER_30")] {
+            sqlx::query("INSERT INTO meetings (id, title, created_at, updated_at) VALUES (?, 'M', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+                .bind(m)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, speaker, audio_start_time, audio_end_time, source_device)
+                 VALUES (?, ?, 'text', '2026-01-01T00:00:00Z', ?, 0.0, 10.0, 'System')",
+            )
+            .bind(format!("{m}-r1"))
+            .bind(m)
+            .bind(cluster)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let greg = SpeakerRepository::find_or_create_by_name(&pool, "Greg").await.unwrap();
+        let session = |live_bindings: std::collections::HashMap<String, String>| OnlineSessionData {
+            cluster_embeddings: OnlineClusterEmbeddings { saw_system_audio: true, ..Default::default() },
+            live_bindings,
+            expected_speaker_ids: Vec::new(),
+            mic_embeddings: Vec::new(),
+            sys_embeddings: Vec::new(),
+            teams_activity: vec![TeamsActivityRow {
+                participant: "Ivan".into(),
+                kind: TeamsActivityKind::Speaking,
+                start_s: lag,
+                end_s: 10.0 + lag,
+            }],
+        };
+        let shown = |id: String| {
+            let pool = pool.clone();
+            async move {
+                let t: crate::database::models::Transcript = sqlx::query_as(&format!(
+                    "{} WHERE t.id = ?",
+                    crate::database::repositories::meeting::TRANSCRIPT_DISPLAY_SELECT
+                ))
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                (t.speaker_label, t.speaker_matched_by)
+            }
+        };
+
+        *ONLINE_SESSION_DATA.lock_or_recover() = Some(session(Default::default()));
+        DiarizationEngine::persist_session(&pool, "m-teams".into()).await.unwrap();
+        assert_eq!(shown("m-teams-r1".into()).await, (Some("Ivan".into()), Some("teams".into())));
+        assert_eq!(SpeakerRepository::load_teams_activity(&pool, "m-teams").await.unwrap().len(), 1, "activity is stored");
+
+        *ONLINE_SESSION_DATA.lock_or_recover() =
+            Some(session([("SPEAKER_30".to_string(), greg.id.clone())].into_iter().collect()));
+        DiarizationEngine::persist_session(&pool, "m-user".into()).await.unwrap();
+        assert_eq!(shown("m-user-r1".into()).await, (Some("Greg".into()), Some("user".into())));
     }
 
     /// A live correction must never be silently dropped: with no session
