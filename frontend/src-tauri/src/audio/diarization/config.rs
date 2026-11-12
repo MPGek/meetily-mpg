@@ -56,10 +56,10 @@ pub const DEFAULT_FINAL_RELABEL_ALL: bool = false;
 
 /// How long the Teams speaking indicator follows the audio it marks
 /// (teams-ui-speaker-names D5): transcript windows are compared against the
-/// Teams activity this much later. The pixel outline lagged by ~1.0 s
-/// (2026-11-10) and the UIA class leads the outline by ~1 s (2026-11-11), so
-/// the class is taken as simultaneous with the audio until task 7.1 measures it.
-pub const TEAMS_DISPLAY_LAG_S: f64 = 0.0;
+/// Teams activity this much later. Measured on the 77-min call of 2026-11-11:
+/// the UIA speaking class switched on a median 0.77 s after the row's speech
+/// onset (IQR 0.50-1.05 s, 114 onsets).
+pub const TEAMS_DISPLAY_LAG_S: f64 = 0.8;
 
 /// Pipeline's clustering-backend maximum speaker count (`u8` local labels).
 pub(crate) const MAX_CLUSTERERS: usize = 255;

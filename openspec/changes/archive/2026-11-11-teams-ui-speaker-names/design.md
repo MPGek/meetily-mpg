@@ -47,7 +47,9 @@ Every 500 ms the observer asks each remote tile, kept as a live UIA element, whe
 The CSS class is internal to Teams and can change in any update. The observer does not try to guess replacements. The session log reports the number of ticks that saw a speaking element, so a rename shows up as "0 speaking intervals" while tiles and mute are still found. The class name is one constant.
 
 ### D5. Fixed display-lag compensation
-Intervals are stored as observed. Every consumer evaluates a transcript window `[a, b]` against the activity at `[a + LAG, b + LAG]`, with one constant `TEAMS_DISPLAY_LAG_S` in `diarization/config.rs`. The pixel outline followed the audio by ~1.0 s and the class leads the outline by ~1 s, so the constant is 0.0 s. Task 7.1 measures it on a recording. Storing raw intervals keeps a later change free of data migration.
+Intervals are stored as observed. Every consumer evaluates a transcript window `[a, b]` against the activity at `[a + LAG, b + LAG]`, with one constant `TEAMS_DISPLAY_LAG_S` in `diarization/config.rs`. The pixel outline followed the audio by ~1.0 s and the class leads the outline by ~1 s, so the constant started at 0.0 s. Task 7.1 measures it on a recording. Storing raw intervals keeps a later change free of data migration.
+
+**Measured (2026-11-12, after archive).** On the 77-min release-build call of 2026-11-11 (meeting-898aae81, 427 system rows), the UIA speaking class switched on a median 0.77 s after a row's speech onset (IQR 0.50–1.05 s, 114 onsets). `TEAMS_DISPLAY_LAG_S` is now 0.8 s. With the old 0.0, the first ~0.8 s of each turn was compared against the previous speaker's indicator. Stored meetings pick up the new lag on re-match, because the raw intervals are unchanged.
 
 ### D6. Persistence: an interval table plus a separate Teams row-match slot
 A migration adds:
