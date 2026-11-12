@@ -103,57 +103,65 @@ impl SpeakerRepository {
         Ok(rows.rows_affected() > 0)
     }
 
-    /// Mark an automatically recognized binding as user-confirmed without
-    /// changing the name and without enrolling new voiceprints. When
-    /// `scope_all` is false (single block) the transcript's override is set to
-    /// the cluster's bound speaker; in every case the cluster's `matched_by`
-    /// flips to 'user' and its `match_score` is cleared, so the `(auto)`
-    /// decoration no longer renders. Returns the number of bindings confirmed
-    /// (0 when the block's cluster has no bound speaker to confirm).
+    /// Mark the speaker a block displays (voiceprint or Teams name) as
+    /// user-confirmed without changing the name and without enrolling new
+    /// voiceprints. The displayed speaker is resolved in the order of
+    /// `TRANSCRIPT_DISPLAY_SELECT`. When the block's cluster is bound to that
+    /// speaker, the cluster flips to 'user' and its score is cleared; for a
+    /// single block (`scope_all` false), or when the name comes from the row
+    /// and the cluster is bound to someone else, the block's override is set
+    /// to the displayed speaker. Returns 1 when something was confirmed, 0
+    /// when the block shows no registry speaker.
     pub async fn confirm_speaker_binding(
         pool: &SqlitePool,
         transcript_id: &str,
         scope_all: bool,
     ) -> Result<usize, SqlxError> {
-        // Resolve the transcript's cluster and its currently bound speaker.
-        let cluster = sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
-            "SELECT t.meeting_id, t.speaker, ms.speaker_id
+        // Keep in step with the name COALESCE in TRANSCRIPT_DISPLAY_SELECT.
+        let resolved = sqlx::query_as::<_, (String, Option<String>, Option<String>, Option<String>)>(
+            "SELECT t.meeting_id, t.speaker, ms.speaker_id,
+                    COALESCE(so.id, CASE WHEN ms.matched_by = 'user' THEN s.id END, st.id,
+                             CASE WHEN ms.matched_by = 'teams' THEN s.id END,
+                             CASE WHEN ms.matched_by = 'user' THEN NULL ELSE sa.id END, s.id)
              FROM transcripts t
+             LEFT JOIN speakers so ON so.id = t.speaker_override_id
              LEFT JOIN meeting_speakers ms
                ON ms.meeting_id = t.meeting_id AND ms.cluster_label = t.speaker
+             LEFT JOIN speakers s ON s.id = ms.speaker_id
+             LEFT JOIN speakers st ON st.id = t.speaker_teams_id
+             LEFT JOIN speakers sa ON sa.id = t.speaker_auto_id
              WHERE t.id = ?",
         )
         .bind(transcript_id)
         .fetch_optional(pool)
         .await?;
-        let Some((meeting_id, Some(cluster_label), Some(bound_speaker_id))) = cluster else {
+        let Some((meeting_id, cluster_label, bound_speaker_id, Some(displayed_id))) = resolved
+        else {
             return Ok(0);
         };
 
-        // Flip the cluster binding to user provenance and clear its score.
-        let rows = sqlx::query(
-            "UPDATE meeting_speakers SET matched_by = 'user', match_score = NULL
-             WHERE meeting_id = ? AND cluster_label = ? AND speaker_id = ?",
-        )
-        .bind(&meeting_id)
-        .bind(&cluster_label)
-        .bind(&bound_speaker_id)
-        .execute(pool)
-        .await?;
-
+        let cluster_matches = bound_speaker_id.as_deref() == Some(displayed_id.as_str());
         let mut tx = pool.begin().await?;
-        if !scope_all {
-            // Single-block confirm: mark THIS transcript as user-owned so it
-            // reads as user provenance via the override join.
+        if let (true, Some(cluster_label)) = (cluster_matches, cluster_label) {
+            sqlx::query(
+                "UPDATE meeting_speakers SET matched_by = 'user', match_score = NULL
+                 WHERE meeting_id = ? AND cluster_label = ?",
+            )
+            .bind(&meeting_id)
+            .bind(&cluster_label)
+            .execute(&mut *tx)
+            .await?;
+        }
+        if !scope_all || !cluster_matches {
+            // The block reads as user provenance via the override join.
             sqlx::query("UPDATE transcripts SET speaker_override_id = ? WHERE id = ?")
-                .bind(&bound_speaker_id)
+                .bind(&displayed_id)
                 .bind(transcript_id)
                 .execute(&mut *tx)
                 .await?;
         }
         tx.commit().await?;
-
-        Ok(rows.rows_affected() as usize)
+        Ok(1)
     }
 
     /// Read cached cluster centroids for a meeting (used by re-match, which
@@ -444,6 +452,83 @@ mod tests {
             after, before,
             "confirming must not create new speaker_embeddings"
         );
+    }
+
+    async fn override_of(pool: &sqlx::SqlitePool, transcript_id: &str) -> Option<String> {
+        sqlx::query_scalar("SELECT speaker_override_id FROM transcripts WHERE id = ?")
+            .bind(transcript_id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn cluster_provenance(pool: &sqlx::SqlitePool) -> Option<String> {
+        SpeakerRepository::get_meeting_speakers(pool, "m1")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| r.cluster_label == "SPEAKER_00")
+            .and_then(|r| r.matched_by)
+    }
+
+    /// A Teams row name on a cluster auto-bound to someone else: confirming
+    /// keeps the displayed (Teams) name and leaves the cluster automatic,
+    /// for a single block and for "apply to all" alike.
+    #[tokio::test]
+    async fn confirm_teams_row_name_pins_the_displayed_speaker() {
+        for scope_all in [false, true] {
+            let pool = setup_pool().await;
+            insert_meeting(&pool, "m1").await;
+            let alex = SpeakerRepository::find_or_create_by_name(&pool, "Alex")
+                .await
+                .unwrap();
+            let ivan = SpeakerRepository::find_or_create_by_name(&pool, "Ivan")
+                .await
+                .unwrap();
+            insert_transcript(&pool, "t1", "m1", "SPEAKER_00").await;
+            SpeakerRepository::set_auto_binding_if_unbound(&pool, "m1", "SPEAKER_00", &alex.id, 0.7)
+                .await
+                .unwrap();
+            SpeakerRepository::set_transcript_teams_match(&pool, "t1", &ivan.id, 0.9)
+                .await
+                .unwrap();
+
+            let n = SpeakerRepository::confirm_speaker_binding(&pool, "t1", scope_all)
+                .await
+                .unwrap();
+            assert_eq!(n, 1);
+            assert_eq!(override_of(&pool, "t1").await.as_deref(), Some(ivan.id.as_str()));
+            assert_eq!(
+                SpeakerRepository::get_transcript_display_name(&pool, "t1")
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("Ivan")
+            );
+            assert_eq!(cluster_provenance(&pool).await.as_deref(), Some("auto"), "scope_all={scope_all}");
+        }
+    }
+
+    /// A Teams cluster binding confirmed for all blocks becomes a user binding
+    /// without a per-block override.
+    #[tokio::test]
+    async fn confirm_teams_cluster_binding_for_all_blocks() {
+        let pool = setup_pool().await;
+        insert_meeting(&pool, "m1").await;
+        let ivan = SpeakerRepository::find_or_create_by_name(&pool, "Ivan")
+            .await
+            .unwrap();
+        insert_transcript(&pool, "t1", "m1", "SPEAKER_00").await;
+        SpeakerRepository::set_teams_binding_unless_user(&pool, "m1", "SPEAKER_00", &ivan.id, 0.8)
+            .await
+            .unwrap();
+
+        let n = SpeakerRepository::confirm_speaker_binding(&pool, "t1", true)
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(cluster_provenance(&pool).await.as_deref(), Some("user"));
+        assert_eq!(override_of(&pool, "t1").await, None);
     }
 
     #[tokio::test]

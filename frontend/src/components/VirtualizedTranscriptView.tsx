@@ -189,6 +189,8 @@ function SpeakerLabel({
     };
 
     const displayName = formatSpeakerDisplay(label || formatSpeakerId(speaker), matchedBy, matchScore);
+    // Voiceprint and Teams names are both automatic and can be confirmed.
+    const canConfirm = matchedBy === 'auto' || matchedBy === 'teams';
 
     // Load registry speakers when popover opens
     useEffect(() => {
@@ -222,7 +224,7 @@ function SpeakerLabel({
             // a confirmation, not a silent no-op: mark it user-owned and clear
             // the `(auto)` suffix. Offline persists via the confirm command;
             // live records the binding so it persists as a user binding at stop.
-            const isConfirm = matchedBy === 'auto' && label !== undefined && sp.name === label;
+            const isConfirm = canConfirm && label !== undefined && sp.name === label;
             if (meetingId) {
                 if (isConfirm) {
                     await recordingService.confirmBlockSpeaker(transcriptId ?? '', scopeAll);
@@ -340,7 +342,7 @@ function SpeakerLabel({
                     >
                         {displayName}
                     </span>
-                    {matchedBy === 'auto' && (
+                    {canConfirm && (
                         <button
                             type="button"
                             onClick={(e) => { e.stopPropagation(); handleConfirm(); }}
