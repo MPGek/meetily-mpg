@@ -491,6 +491,7 @@ pub async fn generate_meeting_summary(
                         app_data_dir,
                         debug_log_dir.clone(),
                         cancellation_token,
+                        true,
                     )
                     .await
                     .and_then(|raw| clean_stage_output("Summary chunk", &raw));
@@ -563,6 +564,7 @@ pub async fn generate_meeting_summary(
                     app_data_dir,
                     debug_log_dir.clone(),
                     cancellation_token,
+                    true,
                 )
                 .await?;
                 let combined = clean_stage_output("Combined summary", &raw_combined)?;
@@ -617,6 +619,7 @@ pub async fn generate_meeting_summary(
             app_data_dir,
             debug_log_dir.clone(),
             cancellation_token,
+            true,
         )
         .await?;
 
@@ -737,6 +740,7 @@ async fn run_markdown_transform(
         app_data_dir,
         debug_log_dir,
         cancellation_token,
+        false, // mechanical stage: thinking adds time, not quality
     )
     .await
     .map_err(|e| format!("{failure_label} failed: {e}"))?;
@@ -1160,6 +1164,68 @@ mod tests {
 
     fn count_containing(bodies: &[String], needle: &str) -> usize {
         bodies.iter().filter(|b| b.contains(needle)).count()
+    }
+
+    #[tokio::test]
+    async fn custom_openai_translation_skips_thinking_but_report_does_not() {
+        let server = MockServer::start().await;
+        mount(&server, "<document>", chat_ok("# Заголовок\nТекст"), None).await;
+        mount(
+            &server,
+            "<transcript_chunks>",
+            chat_ok("# Title\nBody"),
+            None,
+        )
+        .await;
+        let endpoint = format!("{}/v1", server.uri());
+        let template = Template {
+            name: "Test".to_string(),
+            description: "Test template".to_string(),
+            sections: vec![crate::summary::templates::TemplateSection {
+                title: "Summary".to_string(),
+                instruction: "Summarize".to_string(),
+                format: "paragraph".to_string(),
+                item_format: None,
+                example_item_format: None,
+            }],
+        };
+
+        let (final_md, english, _) = generate_meeting_summary(
+            crate::llm::shared_client(),
+            &LLMProvider::CustomOpenAI,
+            "m",
+            "",
+            "[00:01] Me: привет",
+            "",
+            "test",
+            &template,
+            600,
+            None,
+            Some(&endpoint),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("ru"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(english, "# Title\nBody");
+        assert!(final_md.contains("Заголовок"), "{final_md}");
+
+        let all = bodies(&server).await;
+        let report: Vec<_> = all
+            .iter()
+            .filter(|b| b.contains("<transcript_chunks>"))
+            .collect();
+        let translation: Vec<_> = all.iter().filter(|b| b.contains("<document>")).collect();
+        assert_eq!((report.len(), translation.len()), (1, 1));
+        assert!(!report[0].contains("chat_template_kwargs"));
+        assert!(translation[0].contains(r#""chat_template_kwargs":{"enable_thinking":false}"#));
     }
 
     #[test]

@@ -27,6 +27,9 @@ pub struct ChatRequest {
     /// `Some("none")` only for Ollama, to switch reasoning models' thinking off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<&'static str>,
+    /// `{"enable_thinking": false}` only for CustomOpenAI stages that must not think.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_template_kwargs: Option<serde_json::Value>,
 }
 
 // Generic structure for OpenAI-compatible API chat responses
@@ -87,6 +90,29 @@ fn ollama_rejected_reasoning_effort(err: &crate::llm::LlmError) -> bool {
     }
 }
 
+/// True when a custom OpenAI-compatible endpoint rejected `chat_template_kwargs`
+/// (a strict proxy that refuses unknown fields).
+fn custom_rejected_template_kwargs(err: &crate::llm::LlmError) -> bool {
+    matches!(err, crate::llm::LlmError::Http { status: 400 | 422, body }
+        if body.to_lowercase().contains("chat_template_kwargs"))
+}
+
+/// The body field the provider may reject, which is then dropped for one re-send.
+fn compatibility_field(
+    provider: &LLMProvider,
+    allow_thinking: bool,
+    err: &crate::llm::LlmError,
+) -> Option<&'static str> {
+    match provider {
+        LLMProvider::Ollama if ollama_rejected_reasoning_effort(err) => Some("reasoning_effort"),
+        LLMProvider::CustomOpenAI if !allow_thinking && custom_rejected_template_kwargs(err) => {
+            Some("chat_template_kwargs")
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // mirrors generate_summary's parameters
 fn build_chat_request(
     provider: &LLMProvider,
     model_name: &str,
@@ -95,6 +121,7 @@ fn build_chat_request(
     max_tokens: Option<u32>,
     temperature: Option<f32>,
     top_p: Option<f32>,
+    allow_thinking: bool,
 ) -> ChatRequest {
     // For CustomOpenAI, apply optional parameters if provided
     let (max_tokens_val, temperature_val, top_p_val) = if provider == &LLMProvider::CustomOpenAI {
@@ -119,6 +146,8 @@ fn build_chat_request(
         temperature: temperature_val,
         top_p: top_p_val,
         reasoning_effort: (provider == &LLMProvider::Ollama).then_some("none"),
+        chat_template_kwargs: (provider == &LLMProvider::CustomOpenAI && !allow_thinking)
+            .then(|| serde_json::json!({"enable_thinking": false})),
     }
 }
 
@@ -202,10 +231,12 @@ impl LLMProvider {
 /// * `app_data_dir` - Optional app data directory (for BuiltInAI provider)
 /// * `debug_log_dir` - Optional directory for debug logs (LLM interaction payloads)
 /// * `cancellation_token` - Optional token to cancel the request
+/// * `allow_thinking` - false for mechanical stages (translation, normalization):
+///   CustomOpenAI then asks the chat template to skip thinking
 ///
 /// # Returns
 /// The generated summary text or an error message
-#[allow(clippy::too_many_arguments)] // 14 params; a params struct would change every call site; no owning change yet
+#[allow(clippy::too_many_arguments)] // 15 params; a params struct would change every call site; no owning change yet
 pub async fn generate_summary(
     client: &Client,
     provider: &LLMProvider,
@@ -221,6 +252,7 @@ pub async fn generate_summary(
     app_data_dir: Option<&PathBuf>,
     debug_log_dir: Option<PathBuf>,
     cancellation_token: Option<&CancellationToken>,
+    allow_thinking: bool,
 ) -> Result<String, String> {
     // Check if cancelled before starting
     if let Some(token) = cancellation_token {
@@ -331,6 +363,7 @@ pub async fn generate_summary(
             max_tokens,
             temperature,
             top_p,
+            allow_thinking,
         ))
     } else {
         serde_json::json!(ClaudeRequest {
@@ -366,7 +399,8 @@ pub async fn generate_summary(
     // successful `Ok(response)` from `send_with_retry` is already a
     // successful HTTP status; failed statuses come back as `Err(LlmError)`.
     //
-    // Ollama compatibility: if Ollama rejects `reasoning_effort`, send the
+    // Compatibility: if the provider rejects a field we added (Ollama's
+    // `reasoning_effort`, a custom endpoint's `chat_template_kwargs`), send the
     // same request once more without it. That is a different request, not a
     // transport retry, and it is never repeated.
     let retry_policy = crate::llm::RetryPolicy::default();
@@ -381,15 +415,21 @@ pub async fn generate_summary(
             &retry_policy,
         )
         .await;
-        match first {
-            Err(e) if provider == &LLMProvider::Ollama && ollama_rejected_reasoning_effort(&e) => {
+        let rejected = first
+            .as_ref()
+            .err()
+            .and_then(|e| compatibility_field(provider, allow_thinking, e));
+        match (first, rejected) {
+            (Err(e), Some(field)) => {
                 warn!(
-                    "Ollama rejected reasoning_effort ({}); re-sending once without it",
+                    "{} rejected {} ({}); re-sending once without it",
+                    provider_name(provider),
+                    field,
                     e
                 );
                 let mut fallback_body = request_body.clone();
                 if let Some(fields) = fallback_body.as_object_mut() {
-                    fields.remove("reasoning_effort");
+                    fields.remove(field);
                 }
                 crate::llm::send_with_retry(
                     || {
@@ -402,7 +442,7 @@ pub async fn generate_summary(
                 )
                 .await
             }
-            other => other,
+            (other, _) => other,
         }
     };
 
@@ -585,10 +625,45 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn body_for(provider: &LLMProvider) -> serde_json::Value {
+        body_with(provider, true)
+    }
+
+    fn body_with(provider: &LLMProvider, allow_thinking: bool) -> serde_json::Value {
         serde_json::to_value(build_chat_request(
-            provider, "m", "sys", "user", None, None, None,
+            provider,
+            "m",
+            "sys",
+            "user",
+            None,
+            None,
+            None,
+            allow_thinking,
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn only_custom_openai_without_thinking_carries_template_kwargs() {
+        assert_eq!(
+            body_with(&LLMProvider::CustomOpenAI, false)["chat_template_kwargs"],
+            json!({"enable_thinking": false})
+        );
+        assert!(body_with(&LLMProvider::CustomOpenAI, true)
+            .get("chat_template_kwargs")
+            .is_none());
+        for provider in [
+            LLMProvider::OpenAI,
+            LLMProvider::Groq,
+            LLMProvider::OpenRouter,
+            LLMProvider::Ollama,
+        ] {
+            assert!(
+                body_with(&provider, false)
+                    .get("chat_template_kwargs")
+                    .is_none(),
+                "{provider:?} body must not carry chat_template_kwargs"
+            );
+        }
     }
 
     #[test]
@@ -667,6 +742,14 @@ mod tests {
     }
 
     async fn call(provider: LLMProvider, server: &MockServer) -> Result<String, String> {
+        call_with(provider, server, true).await
+    }
+
+    async fn call_with(
+        provider: LLMProvider,
+        server: &MockServer,
+        allow_thinking: bool,
+    ) -> Result<String, String> {
         let ollama = server.uri();
         let custom = format!("{}/v1", server.uri());
         generate_summary(
@@ -684,6 +767,7 @@ mod tests {
             None,
             None,
             None,
+            allow_thinking,
         )
         .await
     }
@@ -764,5 +848,64 @@ mod tests {
         let bodies = request_bodies(&server).await;
         assert_eq!(bodies.len(), 1);
         assert!(bodies[0].get("reasoning_effort").is_none());
+    }
+
+    const TEMPLATE_KWARGS_400: &str =
+        r#"{"error":{"message":"Unrecognized request argument supplied: chat_template_kwargs"}}"#;
+
+    #[tokio::test]
+    async fn custom_rejecting_template_kwargs_is_resent_once_without_it() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(400).set_body_string(TEMPLATE_KWARGS_400))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(ok_body("Готово.")))
+            .mount(&server)
+            .await;
+
+        let text = call_with(LLMProvider::CustomOpenAI, &server, false).await;
+        assert_eq!(text.unwrap(), "Готово.");
+        let bodies = request_bodies(&server).await;
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0]["chat_template_kwargs"]["enable_thinking"], false);
+        assert!(bodies[1].get("chat_template_kwargs").is_none());
+        assert_eq!(bodies[0]["messages"], bodies[1]["messages"]);
+    }
+
+    #[tokio::test]
+    async fn custom_compatibility_resend_is_bounded_to_one() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(400).set_body_string(TEMPLATE_KWARGS_400))
+            .mount(&server)
+            .await;
+
+        assert!(call_with(LLMProvider::CustomOpenAI, &server, false)
+            .await
+            .is_err());
+        assert_eq!(request_bodies(&server).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn custom_unrelated_400_is_not_resent() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_string(r#"{"error":"invalid model"}"#),
+            )
+            .mount(&server)
+            .await;
+
+        assert!(call_with(LLMProvider::CustomOpenAI, &server, false)
+            .await
+            .is_err());
+        assert_eq!(request_bodies(&server).await.len(), 1);
     }
 }
