@@ -206,6 +206,13 @@ fn build_final_report_system_prompt(
 6. Output **only** the completed Markdown report.
 7. If unsure about something, omit it.
 8. {SPEAKER_LABEL_LEGEND}
+9. Work out who is who before writing: use how people address each other, self-references and roles. A `(?)` label can be wrong for a whole block of lines, and two different people can share a first name; keep them apart by surname or role and never merge them.
+10. A decision is only what the group explicitly agreed on or what the person in charge confirmed. Proposals, ideas, hypotheses, opinions and claims someone disputed are NOT decisions: report them as proposals ("X proposed ...; not agreed") in a discussion or open-questions section.
+11. Meetings change course. When a later statement revises or cancels an earlier one, report the final state only (you may add "initially ..., later changed to ...").
+12. The owner of an action item is the person who will do it, not the person who asked for it. Include a task only if someone committed to it or was clearly assigned it; skip ideas that were dropped. Give a due date only if one was stated, otherwise write "Not specified".
+13. The transcript comes from automatic speech recognition and contains garbled words. Never turn an unclear fragment into a name, product, number or date; leave such details out.
+14. Keep the concrete facts that matter (numbers, metrics, estimates, dates, system names) exactly as stated and in their correct context.
+15. A Reference Transcript Segment is a short quote (translated into English) from the line at the given timestamp.
 
 **SECTION-SPECIFIC INSTRUCTIONS:**
 {section_instructions}
@@ -940,6 +947,17 @@ mod tests {
 
         assert!(prompt.contains(ENGLISH_BASE_SUMMARY_INSTRUCTION));
         assert!(prompt.contains("SECTION-SPECIFIC INSTRUCTIONS"));
+    }
+
+    #[test]
+    fn final_report_prompt_carries_analysis_rules() {
+        let prompt = build_final_report_system_prompt("Fill the section", "# <Add Title here>");
+
+        assert!(prompt.contains("never merge them"));
+        assert!(prompt.contains("are NOT decisions"));
+        assert!(prompt.contains("report the final state only"));
+        assert!(prompt.contains("not the person who asked for it"));
+        assert!(prompt.contains("Never turn an unclear fragment into a name"));
     }
 
     #[test]
