@@ -14,6 +14,11 @@ export CUDA_PATH="$CUDA_ROOT"
 export CUDA_PATH_V13_3="$CUDA_ROOT"
 export CUDA_MODULE_LOADING="LAZY"
 
+# whisper-rs-sys forwards GGML_* to CMake. With GGML_NATIVE=ON whisper.cpp builds CUDA
+# kernels only for this machine's GPU (sm_89) and the CPU code for this CPU, so the exe
+# aborts on other GPUs (RTX 50xx = sm_120). OFF = ggml's portable arch list incl. 120a.
+export GGML_NATIVE="OFF"
+
 # Prepend CUDA bin directories to PATH only if not already present.
 add_cuda_path() {
     case ":${PATH}:" in
