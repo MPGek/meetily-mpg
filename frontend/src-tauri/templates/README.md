@@ -23,6 +23,7 @@ General-purpose meeting notes template focusing on key outcomes and actions.
 - Key Decisions
 - Action Items
 - Discussion Highlights
+- Open Questions and Proposals
 
 ## Template Structure
 
