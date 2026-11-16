@@ -12,6 +12,8 @@ Teams names a system-channel row only when one participant speaks for at least h
 - A registry speaker can be marked as a meeting room. This can be done ahead of a meeting in the voiceprint browser, or afterwards from a block's speaker menu. Speech from a room account is named by voiceprints as if Teams were not observed. The room name is shown only when no voiceprint matches. A room account never binds a cluster. Marking or unmarking re-derives the current meeting's Teams names.
 - Live turns from a room account keep their voiceprint name.
 - Re-match and offline re-diarization apply the same rules to the stored activity.
+- Everything observed in Teams is saved to `teams-activity.json` in the meeting folder at stop: every change of a participant's speaking or mute state, plus when the call window went missing. Today it lives only in the database, as already-merged intervals. When the database has no activity for a meeting but the folder has the file, the activity is loaded from the file. Meetings recorded before this change get the file written from their stored intervals the next time their names are derived.
+- Enhance keeps word timings. Today it stores rows without word tokens, so neither the existing cluster split nor the new Teams split can cut those rows. It will request tokens from Whisper and Parakeet, as live transcription already does.
 - Out of scope: cutting the live ASR buffer at Teams speaker changes, and polling Teams faster than now.
 
 ## Capabilities
@@ -22,7 +24,8 @@ None.
 
 ### Modified Capabilities
 
-- `teams-speaker-attribution`: rows are split at Teams speaker changes; overlap pieces are named by voiceprint among the speaking participants and show the speaker count; meeting-room accounts; live, stop-time, cluster and re-match requirements change for rooms and overlaps.
+- `teams-speaker-attribution`: rows are split at Teams speaker changes; overlap pieces are named by voiceprint among the speaking participants and show the speaker count; meeting-room accounts; live, stop-time, cluster and re-match requirements change for rooms and overlaps; observed activity is also saved to, and restored from, a file in the meeting folder.
+- `source-labeled-retranscription`: retranscribed rows carry word-level tokens.
 
 ## Impact
 
@@ -31,6 +34,8 @@ None.
   - `audio/diarization/persist/teams.rs`: new split and overlap passes.
   - `persist/clusters.rs` (refresh path) and `engine.rs::persist_session`: the split runs before row recognition.
   - `streaming/processor.rs`: live room check.
+  - `teams/activity.rs` and `engine.rs`: the observer's change events reach `persist_session`, which writes `teams-activity.json`. `persist/teams.rs` restores from it.
+  - `audio/retranscription.rs`: `transcribe_audio_with_tokens` for both engines, tokens shifted to recording time and stored in `transcripts.tokens`.
 - Database: migration adds `speakers.is_room` and `transcripts.speaker_teams_count`, and new split rows are inserted into `transcripts`.
 - IPC: a command to set or clear the room flag, which re-derives Teams names for a given meeting. `list_speakers` returns the flag.
 - Frontend:

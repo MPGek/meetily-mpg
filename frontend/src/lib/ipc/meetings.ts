@@ -31,6 +31,7 @@ export interface MeetingTranscript {
   speaker_label?: string;
   speaker_matched_by?: string;
   speaker_match_score?: number;
+  speaker_teams_count?: number;
 }
 
 /** Result of `api_get_meeting` (Rust `api::MeetingDetails`). */

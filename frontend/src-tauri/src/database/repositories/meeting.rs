@@ -21,7 +21,7 @@ use tracing::{error, info};
 pub(crate) const TRANSCRIPT_DISPLAY_SELECT: &str = concat!(
     "SELECT t.id, t.meeting_id, t.transcript, t.timestamp, t.summary, t.action_items, ",
     "t.key_points, t.audio_start_time, t.audio_end_time, t.duration, t.source_device, ",
-    "t.speaker, ",
+    "t.speaker, t.speaker_teams_count, ",
     "COALESCE(so.name, CASE WHEN ms.matched_by = 'user' THEN s.name END, st.name, ",
     "CASE WHEN ms.matched_by = 'teams' THEN s.name END, ",
     "CASE WHEN ms.matched_by = 'user' THEN NULL ELSE sa.name END, ",
@@ -143,6 +143,7 @@ impl MeetingsRepository {
                     speaker_label: t.speaker_label,
                     speaker_matched_by: t.speaker_matched_by,
                     speaker_match_score: t.speaker_match_score,
+                    speaker_teams_count: t.speaker_teams_count,
                 })
                 .collect::<Vec<_>>();
 

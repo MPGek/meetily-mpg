@@ -21,6 +21,7 @@ export interface Transcript {
   speaker_label?: string;    // User-assigned speaker name
   speaker_matched_by?: string; // 'user' | 'teams' | 'auto' | 'fallback'
   speaker_match_score?: number; // cosine similarity 0..1 for auto-matched
+  speaker_teams_count?: number; // participants Teams showed speaking together (2+)
   tokens?: TranscriptToken[]; // Word-level timestamps for token diarization
 }
 
@@ -130,6 +131,7 @@ export interface TranscriptSegmentData {
   speaker_label?: string; // User-assigned speaker name
   speaker_matched_by?: string; // 'user' | 'teams' | 'auto' | 'fallback'
   speaker_match_score?: number; // cosine similarity 0..1
+  speaker_teams_count?: number; // participants Teams showed speaking together (2+)
   // Live word-level diarization: display sub-rows for a split block
   // (live-word-level-diarization). Present only while recording.
   blocks?: LiveTranscriptBlock[];

@@ -18,6 +18,8 @@ export interface Speaker {
   is_me: boolean;
   created_at: string;
   updated_at: string;
+  /** A meeting-room account: named by voiceprint, not by the Teams account. */
+  is_room?: boolean;
 }
 
 /** The registry speaker now bound to a meeting cluster. */
@@ -55,6 +57,17 @@ export interface RenameSpeakerArgs {
 
 export async function renameSpeaker(args: RenameSpeakerArgs): Promise<boolean> {
   return invokeTyped<boolean, RenameSpeakerArgs>('rename_speaker', args);
+}
+
+export interface SetSpeakerRoomArgs {
+  speakerId: string;
+  isRoom: boolean;
+  /** Re-derive this meeting's Teams names under the new mark. */
+  meetingId?: string;
+}
+
+export async function setSpeakerRoom(args: SetSpeakerRoomArgs): Promise<boolean> {
+  return invokeTyped<boolean, SetSpeakerRoomArgs>('set_speaker_room', args);
 }
 
 /** Pass `speakerId` to bind an existing person, or `newName` to create one. */

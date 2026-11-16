@@ -310,6 +310,26 @@ pub async fn rename_speaker(
         .map_err(|e| format!("Failed to rename speaker: {}", e))
 }
 
+/// Mark or unmark a registry speaker as a meeting-room account
+/// (teams-speaker-turns D5). With a meeting id, that meeting's Teams names
+/// are re-derived at once under the new mark.
+#[tauri::command]
+pub async fn set_speaker_room(
+    speaker_id: String,
+    is_room: bool,
+    meeting_id: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<bool, String> {
+    let pool = state.db_manager.pool();
+    let found = SpeakerRepository::set_speaker_room(pool, &speaker_id, is_room)
+        .await
+        .map_err(|e| format!("Failed to mark the meeting room: {}", e))?;
+    if let (true, Some(meeting_id)) = (found, meeting_id) {
+        crate::audio::diarization::persist::clusters::refresh_transcript_row_matches(pool, &meeting_id).await?;
+    }
+    Ok(found)
+}
+
 /// Confirm an automatically recognized speaker binding as correct WITHOUT
 /// changing the name and WITHOUT re-enrolling voiceprints. When `scope_all` is
 /// true, flips the whole cluster to user provenance; otherwise also marks the

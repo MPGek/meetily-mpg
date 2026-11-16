@@ -159,6 +159,8 @@ pub struct MeetingTranscript {
     pub speaker_matched_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speaker_match_score: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaker_teams_count: Option<i64>,
 }
 
 /// Meeting metadata without transcripts (for pagination)
@@ -990,6 +992,7 @@ pub async fn api_get_meeting_transcripts<R: Runtime>(
                     speaker_label: t.speaker_label,
                     speaker_matched_by: t.speaker_matched_by,
                     speaker_match_score: t.speaker_match_score,
+                    speaker_teams_count: t.speaker_teams_count,
                 })
                 .collect::<Vec<_>>();
 

@@ -113,13 +113,34 @@ impl SpeakerRepository {
         meeting_id: &str,
     ) -> Result<u64, SqlxError> {
         let rows = sqlx::query(
-            "UPDATE transcripts SET speaker_teams_id = NULL, speaker_teams_score = NULL
-             WHERE meeting_id = ? AND speaker_teams_id IS NOT NULL",
+            "UPDATE transcripts SET speaker_teams_id = NULL, speaker_teams_score = NULL, speaker_teams_count = NULL
+             WHERE meeting_id = ? AND (speaker_teams_id IS NOT NULL OR speaker_teams_count IS NOT NULL)",
         )
         .bind(meeting_id)
         .execute(pool)
         .await?;
         Ok(rows.rows_affected())
+    }
+
+    /// Record how many participants Teams showed speaking over an overlap row
+    /// (teams-speaker-turns D4).
+    pub async fn set_transcript_teams_count(pool: &SqlitePool, transcript_id: &str, count: i64) -> Result<(), SqlxError> {
+        sqlx::query("UPDATE transcripts SET speaker_teams_count = ? WHERE id = ?")
+            .bind(count)
+            .bind(transcript_id)
+            .execute(pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The current Teams row match of one transcript: (speaker id, score).
+    pub async fn get_transcript_teams_match(pool: &SqlitePool, transcript_id: &str) -> Result<Option<(String, f64)>, SqlxError> {
+        let row: Option<(Option<String>, Option<f64>)> =
+            sqlx::query_as("SELECT speaker_teams_id, speaker_teams_score FROM transcripts WHERE id = ?")
+                .bind(transcript_id)
+                .fetch_optional(pool)
+                .await?;
+        Ok(row.and_then(|(id, score)| Some((id?, score.unwrap_or(0.0)))))
     }
 
     /// Bind a cluster to a speaker with `matched_by='teams'` unless the user

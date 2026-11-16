@@ -10,6 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+/// Observer tick in seconds, recorded in the activity file.
+pub const TICK_S: f64 = 0.5;
+
 /// Recording-relative clock, in seconds.
 pub type Clock = Arc<dyn Fn() -> f64 + Send + Sync>;
 
@@ -56,9 +59,12 @@ pub struct TeamsObserver {
 impl TeamsObserver {
     /// Start observing. On non-Windows platforms the thread is not spawned and
     /// the activity stays empty.
-    pub fn start(clock: Clock) -> Self {
+    pub fn start(clock: Clock, rooms: Vec<String>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let activity = Arc::new(Mutex::new(TeamsActivity::new()));
+        let room_count = rooms.len();
+        let mut initial = TeamsActivity::new();
+        initial.set_rooms(rooms);
+        let activity = Arc::new(Mutex::new(initial));
         let stats = Arc::new(Mutex::new(ObserverStats::default()));
         #[cfg(target_os = "windows")]
         let handle = {
@@ -74,7 +80,11 @@ impl TeamsObserver {
             let _ = clock;
             None
         };
-        session_log(if handle.is_some() { "Teams observer started" } else { "Teams observer not started (no thread on this platform)" });
+        session_log(&if handle.is_some() {
+            format!("Teams observer started (Meetily {}, {} meeting room(s) marked)", env!("CARGO_PKG_VERSION"), room_count)
+        } else {
+            "Teams observer not started (no thread on this platform)".to_string()
+        });
         Self { stop, handle, activity, stats }
     }
 
@@ -119,7 +129,7 @@ mod live_check {
     fn teams_observer_live() {
         let start = std::time::Instant::now();
         let secs: u64 = std::env::var("TEAMS_PROBE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(20);
-        let obs = TeamsObserver::start(Arc::new(move || start.elapsed().as_secs_f64()));
+        let obs = TeamsObserver::start(Arc::new(move || start.elapsed().as_secs_f64()), Vec::new());
         std::thread::sleep(std::time::Duration::from_secs(secs));
         let stats = obs.stats.lock().unwrap().clone();
         let activity = obs.stop();
@@ -153,7 +163,7 @@ mod windows_impl {
 
     /// One speaking query per tile costs ~20 ms of cross-process UIA calls, so
     /// 2 Hz keeps the observer near 5% of a core with 6 tiles (2026-11-11).
-    const TICK: Duration = Duration::from_millis(500);
+    const TICK: Duration = Duration::from_millis((super::TICK_S * 1000.0) as u64);
     /// Re-reading tiles is the expensive part (~600 ms for a full scan of every
     /// Teams window, 2026-11-11), so the call window's tiles are refreshed every
     /// 2 s and all windows are rescanned every 10 s or when the call is lost.
@@ -183,6 +193,26 @@ mod windows_impl {
         /// Parsed tiles by their UIA name, so the Text lookup runs only when a
         /// tile's name (participant or mute state) changes.
         parsed: std::cell::RefCell<HashMap<String, TileInfo>>,
+        /// What the last full scan saw, for the session log.
+        diag: std::cell::RefCell<Diag>,
+    }
+
+    /// Diagnostics of one full scan: enough to tell "no Teams window" from
+    /// "window but no tiles" (another Teams build or UI language) from "tiles".
+    #[derive(Default)]
+    struct Diag {
+        teams_windows: usize,
+        /// Top-level windows whose title mentions Teams but whose class is not
+        /// `TeamsWebView` (classic Teams, another build).
+        other_windows: Vec<String>,
+        menu_items: usize,
+        /// Menu items that were not read as tiles: in a localised Teams the
+        /// English tile wording is missing.
+        not_tiles: Vec<String>,
+    }
+
+    fn clip(s: &str, n: usize) -> String {
+        s.chars().take(n).collect()
     }
 
     unsafe fn variant_i4(value: i32) -> VARIANT {
@@ -207,6 +237,7 @@ mod windows_impl {
             name_cache.SetAutomationElementMode(AutomationElementMode_None)?;
             let window_cache = auto.CreateCacheRequest()?;
             window_cache.AddProperty(UIA_ClassNamePropertyId)?;
+            window_cache.AddProperty(UIA_NamePropertyId)?;
             window_cache.AddProperty(UIA_NativeWindowHandlePropertyId)?;
             window_cache.SetAutomationElementMode(AutomationElementMode_None)?;
             // Tiles are found in the (cheaper) control view and kept as live
@@ -219,7 +250,7 @@ mod windows_impl {
             raw_cache.AddProperty(UIA_ClassNamePropertyId)?;
             raw_cache.SetTreeFilter(&auto.RawViewCondition()?)?;
             raw_cache.SetAutomationElementMode(AutomationElementMode_None)?;
-            Ok(Self { auto, menu_items, texts, speaking, name_cache, window_cache, tile_cache, raw_cache, parsed: Default::default() })
+            Ok(Self { auto, menu_items, texts, speaking, name_cache, window_cache, tile_cache, raw_cache, parsed: Default::default(), diag: Default::default() })
         }
 
         /// Top-level Teams windows, minimised ones included.
@@ -227,14 +258,21 @@ mod windows_impl {
             let root = self.auto.GetRootElement()?;
             let all = root.FindAllBuildCache(TreeScope_Children, &self.auto.CreateTrueCondition()?, &self.window_cache)?;
             let mut out = Vec::new();
+            let mut diag = self.diag.borrow_mut();
             for i in 0..all.Length()? {
                 let el = all.GetElement(i)?;
-                if el.CachedClassName().map(|c| c == TEAMS_WINDOW_CLASS).unwrap_or(false) {
+                let class = el.CachedClassName().map(|c| c.to_string()).unwrap_or_default();
+                if class == TEAMS_WINDOW_CLASS {
                     if let Ok(h) = el.CachedNativeWindowHandle() {
                         out.push(h);
                     }
+                } else if let Ok(name) = el.CachedName().map(|n| n.to_string()) {
+                    if name.contains("Teams") && diag.other_windows.len() < 5 {
+                        diag.other_windows.push(format!("{} '{}'", class, clip(&name, 60)));
+                    }
                 }
             }
+            diag.teams_windows = out.len();
             Ok(out)
         }
 
@@ -244,10 +282,15 @@ mod windows_impl {
             let found = win.FindAllBuildCache(TreeScope_Descendants, &self.menu_items, &self.tile_cache)?;
             let mut out = Vec::new();
             let mut parsed = self.parsed.borrow_mut();
+            let mut diag = self.diag.borrow_mut();
+            diag.menu_items += found.Length()? as usize;
             for i in 0..found.Length()? {
                 let el = found.GetElement(i)?;
                 let raw = el.CachedName()?.to_string();
                 if !is_tile_name(&raw) {
+                    if diag.not_tiles.len() < 4 && !raw.is_empty() {
+                        diag.not_tiles.push(clip(&raw, 80));
+                    }
                     continue;
                 }
                 if !parsed.contains_key(&raw) {
@@ -259,7 +302,12 @@ mod windows_impl {
                             }
                         }
                     }
-                    let Some(info) = parse_tile(&raw, &texts) else { continue };
+                    let Some(info) = parse_tile(&raw, &texts) else {
+                        if diag.not_tiles.len() < 4 {
+                            diag.not_tiles.push(format!("unparsed: {}", clip(&raw, 80)));
+                        }
+                        continue;
+                    };
                     parsed.insert(raw.clone(), info);
                 }
                 out.push(Tile { info: parsed[&raw].clone(), el });
@@ -277,6 +325,7 @@ mod windows_impl {
     /// The Teams window with the most participant tiles. Minimised windows
     /// count: their accessibility tree keeps updating.
     unsafe fn find_call(uia: &Uia) -> windows::core::Result<Option<(HWND, Vec<Tile>)>> {
+        *uia.diag.borrow_mut() = Diag::default();
         let mut best: Option<(HWND, Vec<Tile>)> = None;
         for hwnd in uia.teams_windows()? {
             let Ok(tiles) = uia.tiles(hwnd) else { continue };
@@ -299,6 +348,39 @@ mod windows_impl {
                 return;
             }
         };
+        run_loop(&uia, clock, stop, activity, stats);
+        drop(uia);
+        unsafe { CoUninitialize() };
+    }
+
+    /// Log a scan when its outcome changes (no window / window without tiles /
+    /// tiles), and the participant list when it changes.
+    fn log_scan(uia: &Uia, call: &Option<(HWND, Vec<Tile>)>, last: &mut Option<(bool, bool, usize)>) {
+        let d = uia.diag.borrow();
+        let tiles = call.as_ref().map_or(0, |(_, t)| t.len());
+        let key = (d.teams_windows > 0, tiles > 0, tiles);
+        if *last == Some(key) {
+            return;
+        }
+        *last = Some(key);
+        let mut line = format!("Teams scan: {} TeamsWebView window(s), {} menu item(s), {} participant tile(s)", d.teams_windows, d.menu_items, tiles);
+        if !d.other_windows.is_empty() {
+            line += &format!("; other Teams-titled windows: {}", d.other_windows.join(" | "));
+        }
+        if tiles == 0 && !d.not_tiles.is_empty() {
+            line += &format!("; menu items not read as tiles (expects English \"Context menu is available\"): {}", d.not_tiles.join(" | "));
+        }
+        if let Some((_, t)) = call {
+            let names: Vec<String> = t.iter().map(|t| format!("{}{}{}", t.info.name, if t.info.is_self { " (you)" } else { "" }, if t.info.unmuted { "" } else { " (muted)" })).collect();
+            line += &format!("; participants: {}", names.join(", "));
+        }
+        super::session_log(&line);
+    }
+
+    fn run_loop(uia: &Uia, clock: Clock, stop: Arc<AtomicBool>, activity: Arc<Mutex<TeamsActivity>>, stats: Arc<Mutex<ObserverStats>>) {
+        let mut logged_scan: Option<(bool, bool, usize)> = None;
+        let mut logged_names: Vec<String> = Vec::new();
+        let mut first_speaking_logged = false;
         let mut call: Option<(HWND, Vec<Tile>)> = None;
         let mut last_tiles = Instant::now() - TILES_EVERY;
         let mut last_scan = Instant::now() - RESCAN_EVERY;
@@ -320,13 +402,26 @@ mod windows_impl {
                     Some(found) => call = found,
                     None => {
                         last_scan = tick_start;
-                        match unsafe { find_call(&uia) } {
-                            Ok(found) => call = found,
-                            Err(_) => st.uia_errors += 1,
+                        match unsafe { find_call(uia) } {
+                            Ok(found) => {
+                                call = found;
+                                log_scan(uia, &call, &mut logged_scan);
+                            }
+                            Err(e) => {
+                                st.uia_errors += 1;
+                                super::session_log(&format!("Teams scan failed: {}", e));
+                            }
                         }
                     }
                 }
                 st.tiles_ms_total = tick_start.elapsed().as_millis();
+                // Participants joining or leaving show up between full scans.
+                let mut names: Vec<String> = call.iter().flat_map(|(_, t)| t.iter().map(|t| t.info.name.clone())).collect();
+                names.sort();
+                if !names.is_empty() && names != logged_names {
+                    super::session_log(&format!("Teams participants: {}", names.join(", ")));
+                    logged_names = names;
+                }
             }
             let t = clock();
             // None: no call window, or a failed query (the tick is skipped and
@@ -352,6 +447,12 @@ mod windows_impl {
                     Some(tiles) => {
                         st.max_tiles = tiles.len();
                         st.speaking_ticks = tiles.iter().any(|t| t.2) as u64;
+                        if !first_speaking_logged {
+                            if let Some(who) = tiles.iter().find(|t| t.2) {
+                                super::session_log(&format!("Teams: first speaking indicator seen ({} at {:.1} s)", who.0, t));
+                                first_speaking_logged = true;
+                            }
+                        }
                         act.push(t, tiles);
                         last_was_gap = false;
                     }
@@ -378,7 +479,5 @@ mod windows_impl {
                 std::thread::sleep(rest);
             }
         }
-        drop(uia);
-        unsafe { CoUninitialize() };
     }
 }

@@ -58,6 +58,9 @@ pub(crate) struct OnlineSessionData {
     /// Teams call activity observed during the session (teams-ui-speaker-names);
     /// empty when observation was off or saw nothing.
     pub teams_activity: Vec<crate::database::repositories::speaker::TeamsActivityRow>,
+    /// The same activity as change events, for the meeting folder's
+    /// `teams-activity.json` (teams-speaker-turns D6).
+    pub teams_file: Option<crate::audio::meeting_ui::teams::activity_file::ActivityFile>,
 }
 
 pub(crate) static ONLINE_SESSION_DATA: Mutex<Option<OnlineSessionData>> = Mutex::new(None);
@@ -293,7 +296,7 @@ impl DiarizationEngine {
     /// recording-relative seconds, the same clock transcript times use.
     /// Called after the recording started, for a live-diarized session with a
     /// system device.
-    pub fn start_teams_observer(clock: crate::audio::meeting_ui::teams::observer::Clock) {
+    pub fn start_teams_observer(clock: crate::audio::meeting_ui::teams::observer::Clock, rooms: Vec<String>) {
         if !super::config::teams_speaker_names_enabled() {
             crate::audio::meeting_ui::teams::observer::session_log(
                 "Recording started: Teams speaker names are off in settings",
@@ -302,7 +305,7 @@ impl DiarizationEngine {
         }
         let previous = ONLINE_TEAMS_OBSERVER
             .lock_or_recover()
-            .replace(crate::audio::meeting_ui::teams::observer::TeamsObserver::start(clock));
+            .replace(crate::audio::meeting_ui::teams::observer::TeamsObserver::start(clock, rooms));
         if let Some(stale) = previous {
             let _ = stale.stop();
         }
@@ -310,13 +313,20 @@ impl DiarizationEngine {
 
     /// Stop the Teams observer, if one runs, and return its activity
     /// intervals.
-    fn stop_teams_observer() -> Vec<crate::database::repositories::speaker::TeamsActivityRow> {
+    fn stop_teams_observer() -> (
+        Vec<crate::database::repositories::speaker::TeamsActivityRow>,
+        Option<crate::audio::meeting_ui::teams::activity_file::ActivityFile>,
+    ) {
         let Some(observer) = ONLINE_TEAMS_OBSERVER.lock_or_recover().take() else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
         let activity = observer.stop();
-        let rows = activity.lock_or_recover().rows();
-        rows
+        let activity = activity.lock_or_recover();
+        let file = crate::audio::meeting_ui::teams::activity_file::ActivityFile::from_activity(
+            &activity,
+            crate::audio::meeting_ui::teams::observer::TICK_S,
+        );
+        (activity.rows(), Some(file))
     }
 }
 
@@ -353,7 +363,7 @@ impl DiarizationEngine {
         clear_stats();
 
         // The recording is over, so is the Teams observation.
-        let teams_activity = Self::stop_teams_observer();
+        let (teams_activity, teams_file) = Self::stop_teams_observer();
 
         if let Some(task_handle) = online_task {
             info!("⏳ Finalizing online diarization...");
@@ -439,6 +449,7 @@ impl DiarizationEngine {
                                 live_bindings,
                                 expected_speaker_ids: stored_expected,
                                 teams_activity,
+                                teams_file,
                             });
                         }
                         Some(assignments)
@@ -571,6 +582,37 @@ impl DiarizationEngine {
             .await?;
         }
 
+        // Teams activity first (teams-speaker-turns D2): store it and cut system
+        // rows at Teams speaker changes, so the pieces are recognized below
+        // from their own audio. Naming from Teams follows recognition.
+        let teams_stored = !session_data.teams_activity.is_empty()
+            && match SpeakerRepository::write_teams_activity(pool, &meeting_id, &session_data.teams_activity).await {
+                Ok(()) => true,
+                Err(e) => {
+                    crate::audio::meeting_ui::teams::observer::session_log(&format!(
+                        "Failed to store Teams activity for {}: {}",
+                        meeting_id, e
+                    ));
+                    false
+                }
+            };
+        if teams_stored {
+            if let Some(file) = &session_data.teams_file {
+                if let Err(e) = super::persist::teams::write_activity_file(pool, &meeting_id, file).await {
+                    crate::audio::meeting_ui::teams::observer::session_log(&format!(
+                        "Could not save teams-activity.json for {}; the database keeps the activity: {}",
+                        meeting_id, e
+                    ));
+                }
+            }
+            if let Err(e) = super::persist::teams::split_rows_at_teams_turns(pool, &meeting_id).await {
+                crate::audio::meeting_ui::teams::observer::session_log(&format!(
+                    "Teams split failed for {}; rows stay whole: {}",
+                    meeting_id, e
+                ));
+            }
+        }
+
         // Then name each row from its own audio, so a cluster that merged
         // several voices cannot rename the rows whose own embeddings identify
         // somebody else (per-row-speaker-recognition). This reads the raw
@@ -586,17 +628,11 @@ impl DiarizationEngine {
         )
         .await?;
 
-        // Teams names (teams-ui-speaker-names D7): store the observed activity,
-        // then name system rows and clusters from it. Before the user's live
-        // bindings and overrides below, so their decisions land last.
-        if !session_data.teams_activity.is_empty() {
-            match SpeakerRepository::write_teams_activity(pool, &meeting_id, &session_data.teams_activity).await {
-                Ok(()) => super::persist::teams::attribute_from_teams_logged(pool, &meeting_id).await,
-                Err(e) => crate::audio::meeting_ui::teams::observer::session_log(&format!(
-                    "Failed to store Teams activity for {}: {}",
-                    meeting_id, e
-                )),
-            }
+        // Teams names (teams-ui-speaker-names D7): name system rows and
+        // clusters from the stored activity. Before the user's live bindings
+        // and overrides below, so their decisions land last.
+        if teams_stored {
+            super::persist::teams::attribute_from_teams_logged(pool, &meeting_id, Some(&session_data.sys_embeddings)).await;
         }
 
         // Enroll session embeddings for user-assigned clusters (best-8 reparenting,
@@ -1040,6 +1076,7 @@ mod tests {
                 start_s: lag,
                 end_s: 10.0 + lag,
             }],
+            teams_file: None,
         };
         let shown = |id: String| {
             let pool = pool.clone();
@@ -1065,6 +1102,61 @@ mod tests {
             Some(session([("SPEAKER_30".to_string(), greg.id.clone())].into_iter().collect()));
         DiarizationEngine::persist_session(&pool, "m-user".into()).await.unwrap();
         assert_eq!(shown("m-user-r1".into()).await, (Some("Greg".into()), Some("user".into())));
+
+        // teams-speaker-turns 2.3: a worded row across a Teams speaker change
+        // is cut at persist and each piece gets its own Teams name.
+        sqlx::query("INSERT INTO meetings (id, title, created_at, updated_at) VALUES ('m-split', 'M', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let words: Vec<serde_json::Value> =
+            (0..12).map(|i| serde_json::json!({"text": format!(" w{i}"), "start": i as f64, "end": i as f64 + 0.9})).collect();
+        sqlx::query(
+            "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, speaker, audio_start_time, audio_end_time, source_device, tokens)
+             VALUES ('m-split-r1', 'm-split', 'text', '2026-01-01T00:00:00Z', 'SPEAKER_00', 0.0, 11.9, 'System', ?)",
+        )
+        .bind(serde_json::to_string(&words).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let speak = |p: &str, a: f64, b: f64| TeamsActivityRow { participant: p.into(), kind: TeamsActivityKind::Speaking, start_s: a + lag, end_s: b + lag };
+        let mut split_session = session(Default::default());
+        split_session.teams_activity = vec![speak("Ivan", 0.0, 6.0), speak("Marina", 6.0, 12.0)];
+        *ONLINE_SESSION_DATA.lock_or_recover() = Some(split_session);
+        DiarizationEngine::persist_session(&pool, "m-split".into()).await.unwrap();
+        let ids: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM transcripts WHERE meeting_id = 'm-split' ORDER BY audio_start_time").fetch_all(&pool).await.unwrap();
+        // teams-speaker-turns 6.2: the observed activity is saved to the
+        // meeting folder, and it derives the same intervals as the database.
+        let dir = std::env::temp_dir().join(format!("teams-persist-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        sqlx::query("INSERT INTO meetings (id, title, created_at, updated_at, folder_path) VALUES ('m-file', 'M', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', ?)")
+            .bind(dir.to_string_lossy().to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut observed = crate::audio::meeting_ui::teams::activity::TeamsActivity::new();
+        for i in 0..40 {
+            let t = i as f64 * 0.5;
+            observed.push(t, vec![("Ivan".into(), true, t < 8.0), ("Marina".into(), t >= 6.0, t >= 10.0)]);
+        }
+        let mut file_session = session(Default::default());
+        file_session.teams_activity = observed.rows();
+        file_session.teams_file = Some(crate::audio::meeting_ui::teams::activity_file::ActivityFile::from_activity(&observed, 0.5));
+        *ONLINE_SESSION_DATA.lock_or_recover() = Some(file_session);
+        DiarizationEngine::persist_session(&pool, "m-file".into()).await.unwrap();
+        let on_disk = crate::audio::meeting_ui::teams::activity_file::read(&dir).unwrap().expect("teams-activity.json written");
+        assert_eq!(on_disk.source, "observer");
+        let key = |mut v: Vec<TeamsActivityRow>| {
+            v.sort_by(|a, b| a.participant.cmp(&b.participant).then(a.start_s.total_cmp(&b.start_s)));
+            v.into_iter().map(|r| (r.participant, format!("{:?}", r.kind), r.start_s, r.end_s)).collect::<Vec<_>>()
+        };
+        assert_eq!(key(on_disk.rows()), key(SpeakerRepository::load_teams_activity(&pool, "m-file").await.unwrap()));
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(ids.len(), 2, "the row was cut in two");
+        assert_eq!(shown(ids[0].clone()).await, (Some("Ivan".into()), Some("teams".into())));
+        assert_eq!(shown(ids[1].clone()).await, (Some("Marina".into()), Some("teams".into())));
     }
 
     /// A live correction must never be silently dropped: with no session

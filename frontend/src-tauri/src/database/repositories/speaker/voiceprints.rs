@@ -108,14 +108,14 @@ impl SpeakerRepository {
                 speaker_id_filter
             {
                 sqlx::query_as::<_, crate::database::models::Speaker>(
-                    "SELECT id, name, is_me, created_at, updated_at FROM speakers WHERE id = ?",
+                    "SELECT id, name, is_me, created_at, updated_at, is_room FROM speakers WHERE id = ?",
                 )
                 .bind(sid)
                 .fetch_all(pool)
                 .await?
             } else if let (Some(lim), Some(off)) = (limit, offset) {
                 sqlx::query_as::<_, crate::database::models::Speaker>(
-                    "SELECT id, name, is_me, created_at, updated_at FROM speakers ORDER BY name COLLATE NOCASE ASC LIMIT ? OFFSET ?",
+                    "SELECT id, name, is_me, created_at, updated_at, is_room FROM speakers ORDER BY name COLLATE NOCASE ASC LIMIT ? OFFSET ?",
                 )
                 .bind(lim)
                 .bind(off)
@@ -123,14 +123,14 @@ impl SpeakerRepository {
                 .await?
             } else if let Some(lim) = limit {
                 sqlx::query_as::<_, crate::database::models::Speaker>(
-                    "SELECT id, name, is_me, created_at, updated_at FROM speakers ORDER BY name COLLATE NOCASE ASC LIMIT ?",
+                    "SELECT id, name, is_me, created_at, updated_at, is_room FROM speakers ORDER BY name COLLATE NOCASE ASC LIMIT ?",
                 )
                 .bind(lim)
                 .fetch_all(pool)
                 .await?
             } else {
                 sqlx::query_as::<_, crate::database::models::Speaker>(
-                    "SELECT id, name, is_me, created_at, updated_at FROM speakers ORDER BY name COLLATE NOCASE ASC",
+                    "SELECT id, name, is_me, created_at, updated_at, is_room FROM speakers ORDER BY name COLLATE NOCASE ASC",
                 )
                 .fetch_all(pool)
                 .await?

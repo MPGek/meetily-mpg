@@ -358,7 +358,7 @@ export class RecordingService {
   /**
    * List all registry speakers (for editor dropdowns).
    */
-  async listSpeakers(): Promise<Array<{ id: string; name: string; is_me: boolean }>> {
+  async listSpeakers(): Promise<Array<{ id: string; name: string; is_me: boolean; is_room?: boolean }>> {
     return listSpeakers();
   }
 

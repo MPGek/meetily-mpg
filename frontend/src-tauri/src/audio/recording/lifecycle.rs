@@ -392,6 +392,13 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
 
     // Teams observation needs a live session and the system channel it names.
     let observe_teams = online_mode.is_online() && system_device.is_some();
+    if !observe_teams && crate::audio::diarization::config::teams_speaker_names_enabled() {
+        crate::audio::meeting_ui::teams::observer::session_log(&format!(
+            "Recording started without Teams observation: diarization mode {:?}{}",
+            online_mode,
+            if system_device.is_some() { "" } else { ", no system audio device" }
+        ));
+    }
 
     // The live diarization session owns its own state, models and drain task;
     // the engine hands back the sender the pipeline feeds (None when off).
@@ -435,10 +442,22 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     // state transcript times come from (teams-ui-speaker-names D1). The engine
     // checks the opt-in setting.
     if observe_teams {
+        // Meeting-room accounts keep their voiceprint names live
+        // (teams-speaker-turns D5); a room marked later applies at stop.
+        let rooms = match tauri::Manager::try_state::<crate::state::AppState>(&app) {
+            Some(state) => crate::database::repositories::speaker::SpeakerRepository::room_speaker_names(state.db_manager.pool())
+                .await
+                .unwrap_or_else(|e| {
+                    warn!("Could not load meeting rooms: {}", e);
+                    Vec::new()
+                }),
+            None => Vec::new(),
+        };
         let clock_state = session.clone();
-        DiarizationEngine::start_teams_observer(std::sync::Arc::new(move || {
-            clock_state.get_recording_duration().unwrap_or(0.0)
-        }));
+        DiarizationEngine::start_teams_observer(
+            std::sync::Arc::new(move || clock_state.get_recording_duration().unwrap_or(0.0)),
+            rooms,
+        );
     }
 
     // Store the manager globally to keep it alive

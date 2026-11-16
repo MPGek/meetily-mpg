@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: System rows are split at Teams speaker changes
-When a meeting with Teams activity is persisted, re-matched or re-diarized, a system-channel row whose words span a change in the set of speaking participants SHALL be split into one row per stretch. Each piece SHALL hold whole words only. A stretch shorter than 1.0 s SHALL stay with its neighbouring piece. Rows without word timings, rows with a user override and microphone rows SHALL NOT be split.
+When a meeting with Teams activity is persisted, re-matched or re-diarized, a system-channel row whose words span a change of speaker SHALL be split there, one row per speaker, whole words only. Stretches under 1.0 s SHALL join a neighbour. Rows without word timings, user-overridden rows and microphone rows SHALL NOT be split.
 
 #### Scenario: Row cut between two speakers
 - **WHEN** a system row spans 100-112 s with word timings, Teams shows only Ivan speaking over 100-106 s and only Marina over 106-112 s
@@ -22,6 +22,21 @@ When a meeting with Teams activity is persisted, re-matched or re-diarized, a sy
 #### Scenario: Splitting is stable
 - **WHEN** re-match runs on a meeting whose rows were already split at Teams speaker changes
 - **THEN** no row SHALL be split again
+
+### Requirement: Split points follow Teams' late indicator
+Words under several lit tiles SHALL go to whoever speaks alone right after them, else to whoever spoke alone right before. Because Teams lights a new speaker late and never early, each cut SHALL move back to the longest pause of at least 0.2 s within 2 s before the new indicator. The row start SHALL count as such a pause only when the row's first speaker was already lit before the row began.
+
+#### Scenario: Indicator held over a handover
+- **WHEN** Teams shows Ivan alone over 100-106 s, both Ivan and Marina over 106-107.5 s while Ivan's indicator fades, and Marina alone over 107.5-112 s
+- **THEN** the row SHALL become two rows, Ivan's up to 106 s and Marina's from 106 s, with no separate row for the overlap
+
+#### Scenario: Late indicator after a pause
+- **WHEN** Alexander's row ends at 639.0 s, the next row starts at 639.5 s, Alexander's indicator stays lit until 642.1 s and Krystsina's comes on only at 640.5 s
+- **THEN** the second row SHALL NOT be split and SHALL be named Krystsina
+
+#### Scenario: A speaker lit within the row keeps the start
+- **WHEN** a row starts at 900.5 s with Artsiom lit only from 900.5 s and Alexander lit from 901.9 s
+- **THEN** the words before about 901.9 s SHALL stay Artsiom's
 
 ### Requirement: Single-speaker stretches are named from Teams only
 A system-channel row in which exactly one participant speaks SHALL be named from Teams without voiceprint matching deciding its name, unless that participant is a meeting-room account.
@@ -90,7 +105,56 @@ Speech that Teams attributes to a meeting-room account SHALL be named by voicepr
 - **WHEN** Teams shows the room account and Ivan speaking over a row
 - **THEN** the row SHALL be named by voiceprint as if Teams were not observed
 
+### Requirement: Teams activity is restored from the meeting folder
+When a meeting's Teams names are derived (at stop, re-match, offline diarization or the speaker analysis after Enhance) and the database holds no Teams activity for it, the system SHALL load the activity from the meeting folder's activity file, store it in the database and name the meeting from it. A meeting whose database activity has no file yet SHALL get the file written from the stored intervals.
+
+#### Scenario: Database lost, folder kept
+- **WHEN** a meeting folder recorded with Teams activity is opened in an app whose database has no activity for that meeting, and the user runs Enhance
+- **THEN** after the speaker analysis the system rows SHALL carry the same Teams names as before
+
+#### Scenario: Enhance keeps Teams names
+- **WHEN** the user runs Enhance on a meeting recorded with Teams activity
+- **THEN** the new rows SHALL be split and named from Teams by the same rules as at stop time
+
+#### Scenario: Older meeting gets its file
+- **WHEN** a meeting recorded before this change has Teams activity in the database but no activity file, and the user runs re-match
+- **THEN** the meeting folder SHALL then hold an activity file with that meeting's intervals
+
+#### Scenario: Unreadable file
+- **WHEN** the activity file is corrupt or of an unknown version
+- **THEN** the meeting SHALL be named as without Teams activity, and the session log SHALL say why
+
+### Requirement: The session log explains missing Teams names
+With the setting on, the Teams session log SHALL show for every recording whether observation ran, and if not, why. While it runs, the log SHALL record each change in what was found: no Teams call window, a window without recognised participant tiles (with samples of the unrecognised entries), or the participants found. It SHALL also record when the first speaking indicator is seen.
+
+#### Scenario: Observation not started
+- **WHEN** the setting is on and a recording starts without live diarization or without a system audio device
+- **THEN** the log SHALL say the recording runs without Teams observation and name the reason
+
+#### Scenario: No Teams call window
+- **WHEN** observation runs and no Teams call window exists
+- **THEN** the log SHALL show zero Teams call windows, and any other windows whose title mentions Teams
+
+#### Scenario: Window without recognised tiles
+- **WHEN** the Teams call window is found but none of its entries are read as participant tiles, for example in a Teams with a non-English interface
+- **THEN** the log SHALL show the window, zero tiles and samples of the entries that were not read as tiles
+
+#### Scenario: Participants and speaking seen
+- **WHEN** observation finds participant tiles and later a speaking indicator
+- **THEN** the log SHALL list the participants, each later change of that list, and the first speaker seen with the recording time
+
 ## MODIFIED Requirements
+
+### Requirement: Teams activity is reduced to names and time intervals
+Observation SHALL NOT capture the Teams window's pixels. The system SHALL persist, per meeting, only participant display names and time information (speaking, unmuted) so the activity can be used again after the recording. It SHALL keep it both in the database and in an activity file in the meeting folder. The file SHALL hold every observed change of a participant's speaking and mute state and every period without a call window, so the intervals can be derived again exactly.
+
+#### Scenario: No images on disk
+- **WHEN** a recording with Teams observation enabled finishes
+- **THEN** the meeting folder and database SHALL contain no image or pixel data from the Teams window, and SHALL contain the activity intervals
+
+#### Scenario: Activity file written at stop
+- **WHEN** a recording with Teams activity is persisted
+- **THEN** the meeting folder SHALL hold an activity file listing, on the recording clock, each participant's speaking and mute changes and the periods without a call window, and the intervals derived from it SHALL equal those stored in the database
 
 ### Requirement: Live system-channel turns carry the Teams speaker
 During a recording with Teams activity, a live system-channel speaker turn SHALL display the mapped Teams participant's name, with Teams provenance, when exactly one participant other than the local user shows the speaking indicator for at least half of the turn after the display lag is compensated and that participant is not marked as a meeting room. Otherwise the turn SHALL be named as it would be without Teams activity.

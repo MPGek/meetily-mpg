@@ -8,6 +8,61 @@ import { PersonPickerDialog } from '@/components/Voiceprints/dialogs/PersonPicke
 import { ConfirmReplaceDialog } from '@/components/Voiceprints/dialogs/ConfirmReplaceDialog';
 import { ConfirmClearAllDialog } from '@/components/Voiceprints/dialogs/ConfirmClearAllDialog';
 import { ConfirmPurgeCachesDialog } from '@/components/Voiceprints/dialogs/ConfirmPurgeCachesDialog';
+import { listSpeakers, setSpeakerRoom, type Speaker } from '@/lib/ipc/speakers';
+import { useEffect, useState } from 'react';
+import { toast } from 'sonner';
+
+/**
+ * Meeting-room accounts (teams-speaker-turns D5): Teams accounts several
+ * people speak from. Their speech is named by voiceprint, not by the account.
+ * Lists the whole registry, since a room account usually has no voiceprints.
+ */
+function MeetingRoomsPanel() {
+  const [speakers, setSpeakers] = useState<Speaker[]>([]);
+  const [pick, setPick] = useState('');
+  const load = () => listSpeakers().then(setSpeakers).catch((e) => console.error('Failed to load speakers:', e));
+  useEffect(() => { load(); }, []);
+
+  const mark = async (speakerId: string, isRoom: boolean) => {
+    try {
+      await setSpeakerRoom({ speakerId, isRoom });
+      setPick('');
+      await load();
+    } catch (e) {
+      console.error('Failed to change the meeting-room mark:', e);
+      toast.error('Failed to change the meeting-room mark');
+    }
+  };
+
+  const rooms = speakers.filter((s) => s.is_room);
+  return (
+    <div className="bg-white p-4 rounded border">
+      <h3 className="font-semibold mb-1">Meeting rooms</h3>
+      <p className="text-xs text-gray-500 mb-2">
+        Teams accounts that several people speak from. Their speech is named by voice; the account name is shown only when no voice matches.
+        Applies to new recordings; an existing meeting changes on its next re-match.
+      </p>
+      <div className="flex flex-wrap gap-1 mb-2">
+        {rooms.length === 0 && <span className="text-xs text-gray-400">None</span>}
+        {rooms.map((r) => (
+          <span key={r.id} className="text-xs px-2 py-0.5 bg-blue-50 text-blue-800 rounded flex items-center gap-1">
+            {r.name}
+            <button onClick={() => mark(r.id, false)} aria-label={`Unmark ${r.name} as a meeting room`} title="Not a meeting room">×</button>
+          </span>
+        ))}
+      </div>
+      <div className="flex gap-1">
+        <select value={pick} onChange={(e) => setPick(e.target.value)} className="text-xs border rounded px-1 py-0.5" aria-label="Speaker to mark as a meeting room">
+          <option value="">Select a speaker…</option>
+          {speakers.filter((s) => !s.is_room).map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+        </select>
+        <button onClick={() => pick && mark(pick, true)} disabled={!pick} className="text-xs px-2 py-1 bg-blue-100 rounded disabled:opacity-40">
+          Mark as meeting room
+        </button>
+      </div>
+    </div>
+  );
+}
 
 export default function VoiceprintBrowser() {
   const {
@@ -102,6 +157,8 @@ export default function VoiceprintBrowser() {
           </div>
         </div>
       )}
+
+      <MeetingRoomsPanel />
 
       <div className="bg-white p-4 rounded border">
         <div className="flex items-center justify-between mb-2">

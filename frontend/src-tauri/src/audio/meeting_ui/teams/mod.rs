@@ -4,6 +4,7 @@
 //! observer that reads the window's UI Automation tree is Windows-only.
 
 pub mod activity;
+pub mod activity_file;
 pub mod attribution;
 pub mod names;
 pub mod observer;

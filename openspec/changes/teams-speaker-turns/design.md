@@ -15,6 +15,8 @@ Assumptions made without asking (the user did not answer the question):
 1. Rows are cut only at stop, re-match and offline. Live rows and the live ASR buffer are not cut at Teams speaker changes.
 2. The room mark lives on the registry speaker. It is set from the voiceprint browser and from a block's speaker menu.
 
+Requested later by the user: all Teams information is also kept in a file in the meeting folder, so that Enhance and other re-runs can restore it (D6). While checking that, it turned out that Enhance stores rows without word tokens, so neither row split can work after it (D7).
+
 ## Goals / Non-Goals
 
 **Goals:**
@@ -47,7 +49,18 @@ The overlap count asked for is `speakers.len()`. It is computed from the stored 
 `split_rows_at_teams_turns(pool, meeting_id)` in `persist/teams.rs`:
 
 1. Lists the meeting's system rows with tokens. Rows with `speaker_override_id` are skipped.
-2. Partitions each row's window (D1) and turns the stretches into `LabeledSpan`s, one label per distinct speaker set.
+2. Partitions each row's window (D1) and builds one `LabeledSpan` per speaker turn with `attribution::turn_spans`:
+   - **Overlaps.** A stretch with two or more speakers belongs to whoever speaks alone right after it (the new speaker at a handover, the main speaker after a backchannel), else to whoever spoke alone right before.
+   - **Snap.** Each change of speaker moves back to the longest pause (≥ 0.2 s) within 2 s before the new indicator, because Teams lights speakers 0.5–1.8 s late and never early. The row start counts as a pause only when the row's first speaker was already lit before the row began, i.e. was only held over.
+
+   The user's 2026-11-13 report:
+   - Krystsina's reply «Ну, и там было, получается,» went to Alexander. Alexander's indicator was held about 3 s after he stopped, and Krystsina was lit 1.8 s late.
+   - With this rule the row stays whole and is hers.
+   - On the 77-minute call the rule also fixed 900 s («Да, работа есть.» Artsiom | «Отлично, хорошо…» Alexander) and 3874 s.
+   - Known risk: a speaker who really finishes a sentence at the start of a row may lose it to the next speaker (13.11 at 962 s, «это легко объяснить.»).
+   - Snapping inside a row needs real word timings: Whisper spreads words evenly within a segment, so without word alignment only the row start is a real pause.
+
+   An earlier variant gave several-speaker stretches no span at all, so their words went to the nearest single speaker; it put the cut in the middle of a handover. The replay on the 77-minute call (task 8.3) showed why. Cutting at every change of the speaker set gave 649 rows instead of 427 and 171 overlap rows, half of them ≤ 2 s. These were mostly Teams holding the previous speaker's indicator: handover overlaps have a median of 1.6 s. Short tiles lit inside someone else's speech were mostly backchannel, and voice gave 49 of 58 of those to the main speaker.
 3. Calls `split_tokens_by_speaker`. Tokens are atomic, so every cut falls between words.
 
 When it returns more than one block, the row is rewritten exactly as `offline_split.rs` does:
@@ -98,7 +111,7 @@ Command `set_speaker_room(speaker_id, is_room, meeting_id?)`:
 - `list_speakers` gains `is_room`.
 
 Stop-time and re-match rules, where a participant is a room when its mapped registry speaker has `is_room`:
-- **Rows.** A room's single-speaker row gets a Teams match to the room only if the row has no voiceprint row match (`speaker_auto_id IS NULL`) after recognition. `attribute_from_teams` already runs after recognition, so this is a filter, not a reorder. A row with a voiceprint match is left to the voiceprint.
+- **Rows.** A room's single-speaker row gets a Teams match to the room only if, after recognition, the row has no voiceprint row match (`speaker_auto_id IS NULL`) and its cluster has no `auto` or `user` binding. `attribute_from_teams` already runs after recognition, so this is a filter, not a reorder. A row with a voiceprint match is left to the voiceprint.
 - **Clusters.** Rooms are dropped from cluster binding.
 - **Overlaps.** Rooms are excluded from overlap candidates. A room's stretches are excluded from D4(b).
 - **Pieces.** D2 still cuts at a room's turns: a room piece is a clean boundary even though its name comes from the voice.
@@ -110,11 +123,77 @@ Frontend:
 - `VirtualizedTranscriptView.tsx`: a "Meeting room" checkbox item in the speaker popover for blocks whose `matchedBy` is `'teams'` or whose speaker is a room, so it can be unmarked. It calls the command with the meeting id and reloads.
 - The count badge: `×N` next to the name with the tooltip "Teams showed N people speaking".
 
+### D6. Activity file in the meeting folder
+
+`teams-activity.json` sits next to `audio.mp4`, `transcripts.json` and `metadata.json`. The folder comes from `meetings.folder_path`.
+
+Format, version 1:
+
+```json
+{ "version": 1, "source": "observer", "tick_s": 0.5, "lag_s": 0.8, "covered_until": 4620.5,
+  "events": [ { "t": 12.5, "p": "Ivan Auchynnikau", "speaking": true, "unmuted": true },
+              { "t": 13.0, "gap": true }, ... ] }
+```
+
+- **Events.** One event per change: a participant's speaking or unmuted flag flips, a tile appears or disappears (a disappearing tile counts as both flags off), or the call window goes missing (`gap`). Each event carries the tick time. Names are the normalised display names the observer already uses. The local user's tile is never in the file.
+- **Lossless.** `intervals()` only changes state at transitions. `covered_until` is the last tick time, which ends any open interval. Replaying the events into a `TeamsActivity` (one frame per event time plus a final frame at `covered_until`) therefore yields the same `rows()` as the live frames.
+- **Unit test.** Build random frames, write, read, compare `rows()`.
+- **`lag_s` and `tick_s`** are informational. Derivation always uses the current `TEAMS_DISPLAY_LAG_S`, as the database path does.
+- **`source: "intervals"`** marks a file backfilled from database intervals for older meetings. Its events are the interval edges, and `tick_s` is null.
+
+Flow:
+
+1. **Stop.** `TeamsActivity::events()` produces the event list. `stop_teams_observer` returns `(rows, events, covered_until)`, and `OnlineSessionData` carries them. `persist_session` first writes the database rows, as today, then the file. It writes to a temporary file and renames it. A failed write is logged in `teams-observer.log`, and naming goes on from the database.
+2. **Derive.** `attribute_from_teams`, and the split before it, call `ensure_activity(pool, meeting_id)`:
+   - if the database has no rows and the file exists, parse it, rebuild the rows and store them;
+   - if the database has rows and the file is missing, write the file with `source: "intervals"`;
+   - if the file is corrupt or of an unknown version, log it and treat the meeting as having no activity.
+
+   Enhance needs nothing extra: it keeps `meeting_teams_activity` and its automatic speaker analysis ends in `refresh_transcript_row_matches`.
+
+**Alternative:** store only the derived intervals in the file. Rejected: the bridging of short gaps would be baked in, and re-tuning it later would be impossible.
+
+### D7. Enhance keeps word tokens
+
+`retranscription.rs::transcribe_segment` calls `transcribe_audio_with_tokens` on both engines, the calls the live worker uses (`transcription/worker.rs`), and returns the tokens.
+- Tokens are segment-relative. They are shifted by the segment's start time, as `worker.rs` does (`t.start += audio_start_time`).
+- `create_transcript_segments_with_source` and `create_transcript_segments` carry them into `TranscriptSegment.tokens`.
+- The insert in `update_meeting_transcripts` adds the `tokens` column.
+- `transcripts.json` gets them too through the existing serde field.
+
+Word alignment refinement needs no change: `offline_split.rs` already refines tokens without refined timestamps before splitting.
+
+Whisper's `transcribe_audio_with_tokens` takes an initial prompt. Enhance passes `None`, as its text-only call does now, so the text should not change. Task 7.1 checks that the text stays the same.
+
+### D8. A session log that explains a silent observer
+
+From the user's report of 2026-11-16: a release build named speakers from Teams on one computer and not on another. The old log could not show why.
+- "No Teams window" and "a window with no recognised tiles" both ended as "N ticks without a call window".
+- A recording that never started the observer, in a non-live diarization mode or without a system device, left no line at all.
+
+`teams-observer.log` therefore also records:
+- **At recording start:** the app version and the number of marked rooms, or why the recording runs without observation (`lifecycle.rs`: diarization mode, no system device).
+- **On every full scan whose outcome changes:**
+  - the number of `TeamsWebView` windows, menu items and tiles;
+  - up to 5 other top-level windows whose title mentions Teams (classic Teams, another build);
+  - with zero tiles, up to 4 menu items that were not read as tiles. These reveal a localised Teams, since tile detection relies on the English wording "Context menu is available" / "Myself video" / "muted".
+
+  Scan diagnostics are collected in `Uia::diag` and logged by `log_scan` only when the key (window found, tiles found, tile count) changes, so a steady call writes one line.
+- **During the call:** participant list changes (checked every tile refresh), the first speaking indicator with its time, and scan errors.
+
+Participant names stay in the local log; nothing leaves the machine.
+
+**Alternative:** log every scan. Rejected: a 1-hour call rescans 360 times.
+
+**Known gap:** tile detection itself stays English-only. Supporting another Teams language needs its wording, which the new log lines provide.
+
 ## Risks / Trade-offs
 
 - **Teams hold time.** The indicator can stay lit about 1 s after someone stops, which creates false two-speaker stretches. → `MIN_STRETCH_S` merges short ones, and a real overlap row is decided by voice among two candidates, which is right in either case.
 - **Lag error moves a cut by up to one word.** → The cut snaps to token boundaries. 0.8 s is the measured median, so stretch edges are approximate by design.
 - **Rows without tokens are not split.** → Whisper and Parakeet rows carry tokens today. Older meetings may not, and keep whole-row naming.
 - **Cache-only re-match has less evidence.** → Overlap names are kept when unsupported (D4). Single-speaker naming does not need embeddings.
-- **More rows per meeting.** → Pieces are at least 1 s. The 77-minute call is used to check the count (task 6.2).
+- **More rows per meeting.** → Pieces are at least 1 s. The 77-minute call is used to check the count (task 8.3).
+- **The file and the database can disagree.** This happens if the user edits the file or the database is restored from an older backup. → The database wins while it has rows. The file is read only when the database has none, and is never merged.
+- **Enhance with tokens may produce slightly different text** if the token call decodes differently from the text call. → Task 7.1 compares the text of both calls on the same segments.
 - **Changing a room mark rewrites names for that meeting only.** → Other meetings change on their next re-match. This is stated in the UI tooltip.

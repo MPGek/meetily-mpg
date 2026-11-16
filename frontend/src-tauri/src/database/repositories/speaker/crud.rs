@@ -12,7 +12,7 @@ impl SpeakerRepository {
     /// List all registry speakers ordered by name (for the editor dropdown).
     pub async fn list_speakers(pool: &SqlitePool) -> Result<Vec<Speaker>, SqlxError> {
         sqlx::query_as::<_, Speaker>(
-            "SELECT id, name, is_me, created_at, updated_at FROM speakers ORDER BY name COLLATE NOCASE ASC",
+            "SELECT id, name, is_me, created_at, updated_at, is_room FROM speakers ORDER BY name COLLATE NOCASE ASC",
         )
         .fetch_all(pool)
         .await
@@ -21,7 +21,7 @@ impl SpeakerRepository {
     /// Fetch a single speaker by id.
     pub async fn get_speaker(pool: &SqlitePool, id: &str) -> Result<Option<Speaker>, SqlxError> {
         sqlx::query_as::<_, Speaker>(
-            "SELECT id, name, is_me, created_at, updated_at FROM speakers WHERE id = ?",
+            "SELECT id, name, is_me, created_at, updated_at, is_room FROM speakers WHERE id = ?",
         )
         .bind(id)
         .fetch_optional(pool)
@@ -72,7 +72,7 @@ impl SpeakerRepository {
     /// Case-insensitive name lookup.
     pub async fn find_by_name(pool: &SqlitePool, name: &str) -> Result<Option<Speaker>, SqlxError> {
         sqlx::query_as::<_, Speaker>(
-            "SELECT id, name, is_me, created_at, updated_at FROM speakers WHERE name = ? COLLATE NOCASE LIMIT 1",
+            "SELECT id, name, is_me, created_at, updated_at, is_room FROM speakers WHERE name = ? COLLATE NOCASE LIMIT 1",
         )
         .bind(name)
         .fetch_optional(pool)
@@ -98,6 +98,23 @@ impl SpeakerRepository {
             .execute(pool)
             .await?;
         Ok(rows.rows_affected() > 0)
+    }
+
+    /// Mark or unmark a speaker as a meeting-room account
+    /// (teams-speaker-turns D5). Returns false when the speaker does not exist.
+    pub async fn set_speaker_room(pool: &SqlitePool, speaker_id: &str, is_room: bool) -> Result<bool, SqlxError> {
+        let rows = sqlx::query("UPDATE speakers SET is_room = ?, updated_at = ? WHERE id = ?")
+            .bind(is_room)
+            .bind(Utc::now())
+            .bind(speaker_id)
+            .execute(pool)
+            .await?;
+        Ok(rows.rows_affected() > 0)
+    }
+
+    /// Names of the speakers marked as meeting rooms.
+    pub async fn room_speaker_names(pool: &SqlitePool) -> Result<Vec<String>, SqlxError> {
+        sqlx::query_scalar("SELECT name FROM speakers WHERE is_room = 1").fetch_all(pool).await
     }
 
     // ===== Expected speakers =====

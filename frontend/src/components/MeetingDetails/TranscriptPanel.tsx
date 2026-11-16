@@ -241,6 +241,7 @@ export function TranscriptPanel({
           onLoadMore={onLoadMore}
           onUpdateSpeakerLabel={handleUpdateSpeakerLabel}
           meetingId={meetingId}
+          onSpeakersChanged={onRefetchTranscripts}
           onPlayFrom={audioPath ? handlePlayFrom : undefined}
           isAudioPlaying={isAudioPlaying}
           activeSegmentId={activeSegmentId}

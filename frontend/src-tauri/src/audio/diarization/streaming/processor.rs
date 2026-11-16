@@ -1043,6 +1043,9 @@ fn apply_teams_name(
     let Some(activity) = activity else { return };
     let Ok(activity) = activity.lock() else { return };
     if let Some((name, share)) = activity.timeline().sole_speaker(turn.start_time, turn.end_time) {
+        if activity.is_room(&name) {
+            return;
+        }
         turn.display_name = Some(name);
         turn.matched_by = Some("teams".to_string());
         turn.match_score = Some(share as f32);
@@ -1091,6 +1094,16 @@ mod teams_naming_tests {
     #[test]
     fn two_speaking_tiles_leave_the_name_unchanged() {
         let act = activity(|t| (t >= 20.0 + LAG, t >= 20.0 + LAG || t < 5.0));
+        let mut turn = voiceprint_turn();
+        apply_teams_name(&mut turn, Some(act));
+        assert_eq!(turn.display_name.as_deref(), Some("Alex"));
+        assert_eq!(turn.matched_by.as_deref(), Some("auto"));
+    }
+
+    #[test]
+    fn a_meeting_room_keeps_the_voiceprint_name_live() {
+        let act = activity(|t| (t < 10.0, t >= 20.0 + LAG));
+        act.lock().unwrap().set_rooms(["ivan".to_string()]);
         let mut turn = voiceprint_turn();
         apply_teams_name(&mut turn, Some(act));
         assert_eq!(turn.display_name.as_deref(), Some("Alex"));

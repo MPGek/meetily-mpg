@@ -311,6 +311,14 @@ pub(crate) async fn refresh_transcript_row_matches(
     pool: &SqlitePool,
     meeting_id: &str,
 ) -> Result<(u64, usize), String> {
+    // Cut rows at Teams speaker changes before naming them
+    // (teams-speaker-turns D2). No-op without stored activity.
+    if let Err(e) = super::teams::split_rows_at_teams_turns(pool, meeting_id).await {
+        crate::audio::meeting_ui::teams::observer::session_log(&format!(
+            "Teams split failed for {}; rows stay whole: {}",
+            meeting_id, e
+        ));
+    }
     let cleared = SpeakerRepository::clear_meeting_auto_matches(pool, meeting_id)
         .await
         .map_err(|e| format!("Failed to clear row speaker matches: {}", e))?;
@@ -337,7 +345,7 @@ pub(crate) async fn refresh_transcript_row_matches(
     // Re-match and the offline pass both come through here, and both must
     // re-derive Teams names for the current rows and clusters
     // (teams-ui-speaker-names D7). No-op without stored activity.
-    super::teams::attribute_from_teams_logged(pool, meeting_id).await;
+    super::teams::attribute_from_teams_logged(pool, meeting_id, None).await;
     Ok((cleared, recomputed))
 }
 

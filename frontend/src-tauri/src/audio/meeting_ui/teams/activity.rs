@@ -16,6 +16,21 @@ const BRIDGE_GAP_S: f64 = 0.75;
 /// A participant names a window when speaking for at least this share of it.
 pub const ROW_MIN_SHARE: f64 = 0.5;
 
+/// One change in the observed call (teams-speaker-turns D6): a participant's
+/// flags after the change, or `gap` when no tile was visible.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ActivityEvent {
+    pub t: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaking: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmuted: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gap: bool,
+}
+
 struct Frame {
     t: f64,
     /// (participant, unmuted, speaking); empty when no call window was found.
@@ -28,6 +43,8 @@ struct Frame {
 pub struct TeamsActivity {
     frames: Vec<Frame>,
     names: HashMap<String, Arc<str>>,
+    /// Lower-cased names of meeting-room accounts (teams-speaker-turns D5).
+    rooms: std::collections::HashSet<String>,
 }
 
 impl TeamsActivity {
@@ -47,6 +64,19 @@ impl TeamsActivity {
             })
             .collect();
         self.frames.push(Frame { t, tiles });
+    }
+
+    /// Meeting-room accounts known at recording start, by registry name; a
+    /// "Lastname, Firstname" name also matches the first-name-first form.
+    pub fn set_rooms(&mut self, names: impl IntoIterator<Item = String>) {
+        self.rooms = names
+            .into_iter()
+            .flat_map(|n| [n.to_lowercase(), super::names::normalize_name(&n).to_lowercase()])
+            .collect();
+    }
+
+    pub fn is_room(&self, participant: &str) -> bool {
+        self.rooms.contains(&participant.to_lowercase())
     }
 
     /// Record that no call window was found at `t`: every open interval ends here.
@@ -79,6 +109,79 @@ impl TeamsActivity {
         }
         out.sort_by(|a, b| a.start_s.total_cmp(&b.start_s).then(a.participant.cmp(&b.participant)));
         out
+    }
+
+    /// The history as change events (teams-speaker-turns D6): one per flip of
+    /// a participant's speaking or unmuted flag, and one `gap` whenever a tick
+    /// saw no tiles. Replaying them with [`TeamsActivity::from_events`] and the
+    /// returned last tick time gives back the same [`TeamsActivity::rows`].
+    pub fn events(&self) -> (Vec<ActivityEvent>, Option<f64>) {
+        let mut out = Vec::new();
+        let mut state: HashMap<Arc<str>, (bool, bool)> = HashMap::new();
+        let mut in_gap = false;
+        for f in &self.frames {
+            if f.tiles.is_empty() {
+                if !in_gap {
+                    out.push(ActivityEvent { t: f.t, gap: true, ..Default::default() });
+                }
+                in_gap = true;
+                state.clear();
+                continue;
+            }
+            in_gap = false;
+            let mut now: HashMap<Arc<str>, (bool, bool)> =
+                f.tiles.iter().map(|(n, unmuted, speaking)| (n.clone(), (*unmuted, *speaking))).collect();
+            let mut names: Vec<Arc<str>> = state.keys().chain(now.keys()).cloned().collect();
+            names.sort();
+            names.dedup();
+            for name in names {
+                let new = now.get(&name).copied().unwrap_or((false, false));
+                if state.get(&name).copied().unwrap_or((false, false)) != new {
+                    out.push(ActivityEvent { t: f.t, p: Some(name.to_string()), unmuted: Some(new.0), speaking: Some(new.1), gap: false });
+                }
+            }
+            now.retain(|_, v| v.0 || v.1);
+            state = now;
+        }
+        (out, self.covered_until())
+    }
+
+    /// Rebuild an activity from [`TeamsActivity::events`] output.
+    pub fn from_events(events: &[ActivityEvent], covered_until: Option<f64>) -> Self {
+        let mut a = Self::new();
+        let mut state: HashMap<String, (bool, bool)> = HashMap::new();
+        let mut i = 0;
+        while i < events.len() {
+            let t = events[i].t;
+            let mut gap = false;
+            while i < events.len() && events[i].t == t {
+                let e = &events[i];
+                if e.gap {
+                    gap = true;
+                    state.clear();
+                } else if let Some(p) = &e.p {
+                    state.insert(p.clone(), (e.unmuted.unwrap_or(false), e.speaking.unwrap_or(false)));
+                }
+                i += 1;
+            }
+            a.push_state(t, &state, gap);
+        }
+        if let Some(c) = covered_until {
+            if a.covered_until().is_none_or(|last| c > last) {
+                a.push_state(c, &state, state.is_empty());
+            }
+        }
+        a
+    }
+
+    fn push_state(&mut self, t: f64, state: &HashMap<String, (bool, bool)>, gap: bool) {
+        let tiles: Vec<(String, bool, bool)> =
+            state.iter().filter(|(_, s)| s.0 || s.1).map(|(n, s)| (n.clone(), s.0, s.1)).collect();
+        if gap || tiles.is_empty() {
+            self.push_gap(t);
+        } else {
+            self.push(t, tiles);
+        }
     }
 
     /// A query view of the current history, limited to what was observed.
@@ -179,6 +282,102 @@ impl Timeline {
             _ => None,
         }
     }
+
+    /// Participants whose indicator is lit at transcript time `t`
+    /// (lag-compensated).
+    pub fn speaking_at(&self, t: f64) -> Vec<String> {
+        let t = t + crate::audio::diarization::config::TEAMS_DISPLAY_LAG_S;
+        self.speaking.iter().filter(|(_, iv)| iv.iter().any(|&(s, e)| s <= t && t < e)).map(|(n, _)| n.clone()).collect()
+    }
+
+    /// Cut the transcript window `[start, end]` (recording seconds) into
+    /// maximal stretches with a constant set of speaking participants
+    /// (teams-speaker-turns D1). Lag-compensated; returned on the transcript
+    /// clock. When two or more speak, those muted there drop out. Stretches
+    /// shorter than [`MIN_STRETCH_S`] join their longer neighbour; stretches
+    /// where nobody speaks are dropped.
+    pub fn partition(&self, start: f64, end: f64) -> Vec<Stretch> {
+        let lag = crate::audio::diarization::config::TEAMS_DISPLAY_LAG_S;
+        let a = start + lag;
+        let mut b = end + lag;
+        if let Some(c) = self.covered_until {
+            b = b.min(c);
+        }
+        if b - a <= 0.05 {
+            return Vec::new();
+        }
+        let mut cuts: Vec<f64> = vec![a, b];
+        for iv in self.speaking.values().chain(self.unmuted.values()) {
+            for &(s, e) in iv {
+                cuts.extend([s, e].into_iter().filter(|t| *t > a && *t < b));
+            }
+        }
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup();
+        let covers = |iv: Option<&Vec<(f64, f64)>>, t: f64| iv.is_some_and(|iv| iv.iter().any(|&(s, e)| s <= t && t < e));
+
+        let mut out: Vec<Stretch> = Vec::new();
+        for w in cuts.windows(2) {
+            let mid = (w[0] + w[1]) / 2.0;
+            let mut speakers: Vec<String> = self.speaking.iter().filter(|(_, iv)| covers(Some(iv), mid)).map(|(n, _)| n.clone()).collect();
+            if speakers.len() > 1 {
+                let unmuted: Vec<String> = speakers.iter().filter(|n| covers(self.unmuted.get(*n), mid)).cloned().collect();
+                if !unmuted.is_empty() {
+                    speakers = unmuted;
+                }
+            }
+            speakers.sort();
+            push_merged(&mut out, Stretch { start: w[0] - lag, end: w[1] - lag, speakers });
+        }
+        // Absorb short stretches (shortest first) into their longer neighbour.
+        while out.len() > 1 {
+            let Some((i, _)) = out
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.end - s.start < MIN_STRETCH_S)
+                .min_by(|x, y| (x.1.end - x.1.start).total_cmp(&(y.1.end - y.1.start)))
+            else {
+                break;
+            };
+            let len = |s: &Stretch| s.end - s.start;
+            let into = match (i.checked_sub(1).map(|p| &out[p]), out.get(i + 1)) {
+                (Some(p), Some(n)) => if len(p) >= len(n) { i - 1 } else { i + 1 },
+                (Some(_), None) => i - 1,
+                _ => i + 1,
+            };
+            let short = out.remove(i);
+            let target = if into > i { into - 1 } else { into };
+            out[target].start = out[target].start.min(short.start);
+            out[target].end = out[target].end.max(short.end);
+            // Neighbours that now share a set become one stretch.
+            let merged: Vec<Stretch> = std::mem::take(&mut out);
+            for s in merged {
+                push_merged(&mut out, s);
+            }
+        }
+        out.retain(|s| !s.speakers.is_empty());
+        out
+    }
+}
+
+/// Stretches shorter than this are mostly Teams' ~1 s indicator update and
+/// hold time, not a real change of speaker.
+pub const MIN_STRETCH_S: f64 = 1.0;
+
+/// A stretch of recording time with one constant set of speaking participants.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stretch {
+    pub start: f64,
+    pub end: f64,
+    /// Sorted participant names; empty while nobody speaks.
+    pub speakers: Vec<String>,
+}
+
+fn push_merged(out: &mut Vec<Stretch>, s: Stretch) {
+    match out.last_mut() {
+        Some(last) if last.speakers == s.speakers => last.end = last.end.max(s.end),
+        _ => out.push(s),
+    }
 }
 
 #[cfg(test)]
@@ -252,6 +451,51 @@ mod tests {
     fn below_half_is_not_enough() {
         let tl = Timeline::from_rows(&[speak("Ivan", 0.0, 4.0)], None);
         assert_eq!(tl.sole_speaker(0.0, 10.0), None);
+    }
+
+    fn sets(st: &[Stretch]) -> Vec<(f64, f64, Vec<&str>)> {
+        st.iter()
+            .map(|s| ((s.start * 100.0).round() / 100.0, (s.end * 100.0).round() / 100.0, s.speakers.iter().map(String::as_str).collect()))
+            .collect()
+    }
+
+    #[test]
+    fn partition_cuts_between_back_to_back_speakers() {
+        let tl = Timeline::from_rows(&[speak("Ivan", 100.0, 106.0), speak("Marina", 106.0, 112.0)], None);
+        assert_eq!(sets(&tl.partition(100.0, 112.0)), vec![(100.0, 106.0, vec!["Ivan"]), (106.0, 112.0, vec!["Marina"])]);
+    }
+
+    #[test]
+    fn partition_absorbs_a_short_flicker() {
+        let tl = Timeline::from_rows(&[speak("Ivan", 0.0, 10.0), speak("Marina", 4.0, 4.6)], None);
+        assert_eq!(sets(&tl.partition(0.0, 10.0)), vec![(0.0, 10.0, vec!["Ivan"])]);
+    }
+
+    #[test]
+    fn partition_keeps_an_overlap_stretch() {
+        let rows = [
+            speak("Ivan", 0.0, 8.0),
+            speak("Marina", 5.0, 12.0),
+            unmute("Ivan", 0.0, 12.0),
+            unmute("Marina", 0.0, 12.0),
+        ];
+        let tl = Timeline::from_rows(&rows, None);
+        assert_eq!(
+            sets(&tl.partition(0.0, 12.0)),
+            vec![(0.0, 5.0, vec!["Ivan"]), (5.0, 8.0, vec!["Ivan", "Marina"]), (8.0, 12.0, vec!["Marina"])]
+        );
+    }
+
+    #[test]
+    fn partition_drops_a_muted_co_speaker() {
+        let rows = [speak("Ivan", 0.0, 10.0), speak("Bob", 0.0, 10.0), unmute("Ivan", 0.0, 10.0)];
+        assert_eq!(sets(&Timeline::from_rows(&rows, None).partition(0.0, 10.0)), vec![(0.0, 10.0, vec!["Ivan"])]);
+    }
+
+    #[test]
+    fn partition_drops_silence_and_bridges_short_gaps() {
+        let tl = Timeline::from_rows(&[speak("Ivan", 0.0, 4.0), speak("Ivan", 4.5, 8.0), speak("Marina", 20.0, 25.0)], None);
+        assert_eq!(sets(&tl.partition(0.0, 25.0)), vec![(0.0, 8.0, vec!["Ivan"]), (20.0, 25.0, vec!["Marina"])]);
     }
 
     #[test]
