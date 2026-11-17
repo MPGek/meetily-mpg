@@ -144,7 +144,7 @@ mod live_check {
 #[cfg(target_os = "windows")]
 mod windows_impl {
     use super::super::activity::TeamsActivity;
-    use super::super::names::{is_tile_name, parse_tile, TileInfo};
+    use super::super::names::{parse_tile_in, TileContext, TileInfo};
     use super::{Clock, ObserverStats};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -195,6 +195,12 @@ mod windows_impl {
         parsed: std::cell::RefCell<HashMap<String, TileInfo>>,
         /// What the last full scan saw, for the session log.
         diag: std::cell::RefCell<Diag>,
+        /// Distinct tile names logged so far with how they were read
+        /// (capped), so another Teams language shows its exact wording.
+        tiles_logged: std::cell::Cell<usize>,
+        /// The tile context each window was last read with (design D5): when
+        /// it changes, that window's cached parses are dropped.
+        contexts: std::cell::RefCell<HashMap<isize, TileContext>>,
     }
 
     /// Diagnostics of one full scan: enough to tell "no Teams window" from
@@ -215,6 +221,10 @@ mod windows_impl {
         s.chars().take(n).collect()
     }
 
+    fn at<T>(step: &str, r: windows::core::Result<T>) -> Result<T, String> {
+        r.map_err(|e| format!("{}: {}", step, e))
+    }
+
     unsafe fn variant_i4(value: i32) -> VARIANT {
         let mut v = VARIANT::default();
         (*v.Anonymous.Anonymous).vt = VT_I4;
@@ -223,8 +233,13 @@ mod windows_impl {
     }
 
     impl Uia {
-        unsafe fn new() -> windows::core::Result<Self> {
-            let auto: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+        /// Errors name the step that failed, for the session log.
+        unsafe fn new() -> Result<Self, String> {
+            let auto: IUIAutomation = at("create CUIAutomation", CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))?;
+            Self::with(auto).map_err(|e| format!("set up queries: {}", e))
+        }
+
+        unsafe fn with(auto: IUIAutomation) -> windows::core::Result<Self> {
             let menu_items = auto.CreatePropertyCondition(UIA_ControlTypePropertyId, &variant_i4(UIA_MenuItemControlTypeId.0))?;
             let texts = auto.CreatePropertyCondition(UIA_ControlTypePropertyId, &variant_i4(UIA_TextControlTypeId.0))?;
             let mut class = VARIANT::default();
@@ -250,7 +265,7 @@ mod windows_impl {
             raw_cache.AddProperty(UIA_ClassNamePropertyId)?;
             raw_cache.SetTreeFilter(&auto.RawViewCondition()?)?;
             raw_cache.SetAutomationElementMode(AutomationElementMode_None)?;
-            Ok(Self { auto, menu_items, texts, speaking, name_cache, window_cache, tile_cache, raw_cache, parsed: Default::default(), diag: Default::default() })
+            Ok(Self { auto, menu_items, texts, speaking, name_cache, window_cache, tile_cache, raw_cache, parsed: Default::default(), diag: Default::default(), tiles_logged: Default::default(), contexts: Default::default() })
         }
 
         /// Top-level Teams windows, minimised ones included.
@@ -284,10 +299,25 @@ mod windows_impl {
             let mut parsed = self.parsed.borrow_mut();
             let mut diag = self.diag.borrow_mut();
             diag.menu_items += found.Length()? as usize;
+            let mut items = Vec::new();
             for i in 0..found.Length()? {
                 let el = found.GetElement(i)?;
                 let raw = el.CachedName()?.to_string();
-                if !is_tile_name(&raw) {
+                items.push((raw, el));
+            }
+            // Tiles and descriptions are learned from all of the window's
+            // menu items, so any Teams language reads (design D5).
+            let names: Vec<&str> = items.iter().map(|(raw, _)| raw.as_str()).collect();
+            let ctx = TileContext::from_names(&names);
+            let mut contexts = self.contexts.borrow_mut();
+            if contexts.get(&(hwnd.0 as isize)) != Some(&ctx) {
+                for raw in &names {
+                    parsed.remove(*raw);
+                }
+                contexts.insert(hwnd.0 as isize, ctx.clone());
+            }
+            for (raw, el) in items {
+                if !ctx.is_tile(&raw) {
                     if diag.not_tiles.len() < 4 && !raw.is_empty() {
                         diag.not_tiles.push(clip(&raw, 80));
                     }
@@ -302,12 +332,22 @@ mod windows_impl {
                             }
                         }
                     }
-                    let Some(info) = parse_tile(&raw, &texts) else {
+                    let Some(info) = parse_tile_in(&ctx, &raw, &texts) else {
                         if diag.not_tiles.len() < 4 {
                             diag.not_tiles.push(format!("unparsed: {}", clip(&raw, 80)));
                         }
                         continue;
                     };
+                    if self.tiles_logged.get() < 20 {
+                        self.tiles_logged.set(self.tiles_logged.get() + 1);
+                        super::session_log(&format!(
+                            "Teams tile '{}' read as '{}'{}{}",
+                            clip(&raw, 160),
+                            info.name,
+                            if info.is_self { " (you)" } else { "" },
+                            if info.unmuted { "" } else { " (muted)" }
+                        ));
+                    }
                     parsed.insert(raw.clone(), info);
                 }
                 out.push(Tile { info: parsed[&raw].clone(), el });
@@ -340,16 +380,39 @@ mod windows_impl {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
-        let uia = match unsafe { Uia::new() } {
-            Ok(u) => u,
-            Err(e) => {
-                super::session_log(&format!("Teams observer: UI Automation unavailable: {}", e));
-                unsafe { CoUninitialize() };
-                return;
+        // Creating UI Automation can fail transiently (seen 2026-11-16 as
+        // E_FAIL on another computer, in the same second another watcher
+        // created its own): retry every second for the whole recording.
+        let mut attempts = 0u32;
+        let uia = loop {
+            attempts += 1;
+            match unsafe { Uia::new() } {
+                Ok(u) => {
+                    if attempts > 1 {
+                        super::session_log(&format!("Teams observer: UI Automation ready after {} attempts", attempts));
+                    }
+                    break Some(u);
+                }
+                Err(e) => {
+                    if attempts == 1 || attempts % 60 == 0 {
+                        super::session_log(&format!("Teams observer: UI Automation unavailable (attempt {}), retrying every second: {}", attempts, e));
+                    }
+                    for _ in 0..10 {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        super::session_log(&format!("Teams observer: UI Automation never became available ({} attempts)", attempts));
+                        break None;
+                    }
+                }
             }
         };
-        run_loop(&uia, clock, stop, activity, stats);
-        drop(uia);
+        if let Some(uia) = uia {
+            run_loop(&uia, clock, stop, activity, stats);
+        }
         unsafe { CoUninitialize() };
     }
 
