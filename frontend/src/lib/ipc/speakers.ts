@@ -162,6 +162,11 @@ export async function replaceSpeaker(args: ReplaceSpeakerArgs): Promise<ReplaceS
   return invokeTyped<ReplaceSpeakerResult, ReplaceSpeakerArgs>('replace_speaker', args);
 }
 
+/** Removes the speaker from the registry; its meeting bindings become anonymous. */
+export async function deleteSpeaker(args: { speakerId: string }): Promise<boolean> {
+  return invokeTyped<boolean, { speakerId: string }>('delete_speaker', args);
+}
+
 export interface PreviewReplaceSpeakerArgs {
   source: string;
 }

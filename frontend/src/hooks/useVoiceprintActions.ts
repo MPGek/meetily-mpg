@@ -1,6 +1,7 @@
 import { useEffect, useState, useCallback } from 'react';
 import {
   clearAllVoiceprints,
+  deleteSpeaker,
   findOrCreateSpeaker,
   getVoiceprintAudio,
   listSpeakers,
@@ -25,6 +26,7 @@ import { useAudioPlayer } from '@/hooks/useAudioPlayer';
 import { visibleRows } from '@/lib/voiceprint-suspect';
 import type { SpeakerLite } from '@/components/Voiceprints/dialogs/PersonPickerDialog';
 import { formatBytes } from '@/components/Voiceprints/formatBytes';
+import type { PendingConfirm } from '@/components/Voiceprints/dialogs/ConfirmActionDialog';
 
 /** State, `load()` refetch and every action handler behind `VoiceprintBrowser`. */
 export function useVoiceprintActions() {
@@ -39,6 +41,7 @@ export function useVoiceprintActions() {
   const [speakersList, setSpeakersList] = useState<SpeakerLite[]>([]);
   const [clearAllOpen, setClearAllOpen] = useState(false);
   const [purgeCachesOpen, setPurgeCachesOpen] = useState(false);
+  const [pendingConfirm, setPendingConfirm] = useState<(PendingConfirm & { run: () => Promise<void> }) | null>(null);
   const player = useAudioPlayer(audioPath);
 
   // Collapse/expand state — set of expanded group ids: `speaker:${id}` / `meeting:${id}`
@@ -158,19 +161,20 @@ export function useVoiceprintActions() {
     }
   };
 
-  const handleReject = async (row: VoiceprintRow, permanent: boolean) => {
-    const confirmText = permanent ? 'Permanently delete this voiceprint?' : 'Demote this voiceprint to unconfirmed cache?';
-    if (!window.confirm(confirmText)) return;
-    try {
-      const res = await rejectVoiceprint({ id: row.id, permanent });
-      if (res.speaker_id && res.remaining_prototypes === 0) {
-        window.alert(`Speaker now has no voiceprints and will not be auto-assigned until reconfirmed.`);
-      }
-      await load();
-    } catch (e) {
-      setError(String(e));
-    }
-  };
+  const handleReject = (row: VoiceprintRow, permanent: boolean) =>
+    setPendingConfirm({
+      title: permanent ? 'Permanently delete this voiceprint?' : 'Demote this voiceprint to unconfirmed cache?',
+      message: permanent
+        ? 'The voiceprint and its stored clip are removed. This cannot be undone.'
+        : 'The voiceprint stops being used for recognition and moves to its meeting’s unconfirmed caches.',
+      confirmLabel: permanent ? 'Delete' : 'Demote',
+      run: async () => {
+        const res = await rejectVoiceprint({ id: row.id, permanent });
+        if (res.speaker_id && res.remaining_prototypes === 0) {
+          window.alert(`Speaker now has no voiceprints and will not be auto-assigned until reconfirmed.`);
+        }
+      },
+    });
 
   // ——— Verification (voiceprint-verification) ———
   const [hideVerified, setHideVerified] = useState(false);
@@ -188,6 +192,29 @@ export function useVoiceprintActions() {
   const handleVerifySpeaker = async (speakerId: string) => {
     try {
       await verifySpeaker({ speakerId });
+      await load();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const handleDeleteSpeaker = (speakerId: string, name: string) =>
+    setPendingConfirm({
+      title: `Delete speaker “${name}”?`,
+      message:
+        'The speaker and all their voiceprints are removed. Meetings that named them show an anonymous speaker (or the Teams name) instead. This cannot be undone.',
+      confirmLabel: 'Delete speaker',
+      run: async () => {
+        await deleteSpeaker({ speakerId });
+      },
+    });
+
+  const runPendingConfirm = async () => {
+    const pending = pendingConfirm;
+    if (!pending) return;
+    setPendingConfirm(null);
+    try {
+      await pending.run();
       await load();
     } catch (e) {
       setError(String(e));
@@ -355,6 +382,10 @@ export function useVoiceprintActions() {
     handleReject,
     handleVerifyRow,
     handleVerifySpeaker,
+    handleDeleteSpeaker,
+    pendingConfirm,
+    setPendingConfirm,
+    runPendingConfirm,
     handleVerifyMeeting,
     visiblePrototypes,
     visibleCaches,

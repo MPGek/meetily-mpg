@@ -578,6 +578,24 @@ mod tests {
         );
     }
 
+    /// delete-registry-speaker 1.3: rows that named a deleted speaker show the
+    /// next source and are no longer reported as the user's decision.
+    #[tokio::test]
+    async fn deleted_speaker_falls_through_to_the_next_source() {
+        let pool = setup_pool().await;
+        bind_cluster(&pool, "spk-bob", "user", None).await;
+        row(&pool, "t1", Some("spk-bob"), Some(("spk-alex", 0.8)), None).await;
+        row(&pool, "t2", None, None, None).await;
+        teams_row(&pool, "t2", "spk-ivan", 0.9).await;
+
+        assert!(crate::database::repositories::speaker::SpeakerRepository::delete_speaker(&pool, "spk-bob")
+            .await
+            .unwrap());
+
+        assert_eq!(displayed(&pool, "t1").await, (Some("Alex".to_string()), Some("auto".to_string()), Some(0.8)));
+        assert_eq!(displayed(&pool, "t2").await, (Some("Ivan".to_string()), Some("teams".to_string()), Some(0.9)));
+    }
+
     async fn teams_row(pool: &SqlitePool, id: &str, speaker_id: &str, score: f64) {
         sqlx::query("UPDATE transcripts SET speaker_teams_id = ?, speaker_teams_score = ? WHERE id = ?")
             .bind(speaker_id)

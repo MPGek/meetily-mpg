@@ -8,6 +8,7 @@ import { PersonPickerDialog } from '@/components/Voiceprints/dialogs/PersonPicke
 import { ConfirmReplaceDialog } from '@/components/Voiceprints/dialogs/ConfirmReplaceDialog';
 import { ConfirmClearAllDialog } from '@/components/Voiceprints/dialogs/ConfirmClearAllDialog';
 import { ConfirmPurgeCachesDialog } from '@/components/Voiceprints/dialogs/ConfirmPurgeCachesDialog';
+import { ConfirmActionDialog } from '@/components/Voiceprints/dialogs/ConfirmActionDialog';
 import { listSpeakers, setSpeakerRoom, type Speaker } from '@/lib/ipc/speakers';
 import { useEffect, useState } from 'react';
 import { toast } from 'sonner';
@@ -93,6 +94,10 @@ export default function VoiceprintBrowser() {
     handleReject,
     handleVerifyRow,
     handleVerifySpeaker,
+    handleDeleteSpeaker,
+    pendingConfirm,
+    setPendingConfirm,
+    runPendingConfirm,
     handleVerifyMeeting,
     visiblePrototypes,
     visibleCaches,
@@ -251,6 +256,13 @@ export default function VoiceprintBrowser() {
                     </button>
                     <button onClick={() => setPicker({ mode: 'replace', sourceId: sp.speaker_id, sourceName: sp.speaker_name })} className="text-xs px-2 py-1 bg-amber-100 rounded">
                       Replace speaker across meetings
+                    </button>
+                    <button
+                      onClick={() => handleDeleteSpeaker(sp.speaker_id, sp.speaker_name)}
+                      className="text-xs px-2 py-1 bg-red-100 text-red-700 rounded"
+                      title="Remove this speaker from the registry; their meetings show an anonymous speaker"
+                    >
+                      Delete
                     </button>
                   </div>
                 </div>
@@ -492,6 +504,11 @@ export default function VoiceprintBrowser() {
         onConfirm={handlePurgeCachesConfirm}
         cacheCount={stats?.cache_count ?? 0}
         clipCount={cacheClipCount}
+      />
+      <ConfirmActionDialog
+        pending={pendingConfirm}
+        onClose={() => setPendingConfirm(null)}
+        onConfirm={runPendingConfirm}
       />
     </div>
   );

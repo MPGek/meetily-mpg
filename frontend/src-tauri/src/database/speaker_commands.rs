@@ -535,6 +535,16 @@ pub async fn replace_speaker(
         })
 }
 
+#[tauri::command]
+pub async fn delete_speaker(
+    speaker_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<bool, String> {
+    SpeakerRepository::delete_speaker(state.db_manager.pool(), &speaker_id)
+        .await
+        .map_err(|e| format!("Failed to delete speaker: {}", e))
+}
+
 #[derive(Debug, Serialize)]
 pub struct SpeakerRepositoryReplaceResult {
     pub affected_meetings: i64,

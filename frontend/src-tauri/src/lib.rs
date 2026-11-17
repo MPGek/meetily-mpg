@@ -866,6 +866,7 @@ pub fn run() {
             database::speaker_commands::verify_meeting_caches,
             database::speaker_commands::get_voiceprint_audio,
             database::speaker_commands::replace_speaker,
+            database::speaker_commands::delete_speaker,
             database::speaker_commands::find_or_create_speaker,
             database::speaker_commands::preview_replace_speaker,
             database::speaker_commands::clear_all_voiceprints,

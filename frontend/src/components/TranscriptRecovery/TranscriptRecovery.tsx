@@ -44,6 +44,7 @@ export function TranscriptRecovery({
   const [isLoadingPreview, setIsLoadingPreview] = useState(false);
   const [isRecovering, setIsRecovering] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
 
   // Reset selection when dialog opens
   useEffect(() => {
@@ -63,6 +64,7 @@ export function TranscriptRecovery({
 
   const handleMeetingSelect = async (meetingId: string) => {
     setSelectedMeetingId(meetingId);
+    setConfirmingDelete(false);
     setIsLoadingPreview(true);
 
     try {
@@ -96,10 +98,7 @@ export function TranscriptRecovery({
   const handleDelete = async () => {
     if (!selectedMeetingId) return;
 
-    if (!confirm('Are you sure you want to delete this meeting? This cannot be undone.')) {
-      return;
-    }
-
+    setConfirmingDelete(false);
     setIsDeleting(true);
     try {
       await onDelete(selectedMeetingId);
@@ -273,9 +272,21 @@ export function TranscriptRecovery({
           >
             Cancel
           </Button>
+          {confirmingDelete ? (
+            <>
+              <span className="self-center text-sm text-red-700">Delete this meeting? This cannot be undone.</span>
+              <Button variant="outline" onClick={() => setConfirmingDelete(false)}>
+                Keep
+              </Button>
+              <Button variant="destructive" onClick={handleDelete}>
+                <Trash2 className="w-4 h-4 mr-2" />
+                Confirm delete
+              </Button>
+            </>
+          ) : (
           <Button
             variant="destructive"
-            onClick={handleDelete}
+            onClick={() => setConfirmingDelete(true)}
             disabled={!selectedMeetingId || isRecovering || isDeleting}
           >
             {isDeleting ? (
@@ -290,6 +301,7 @@ export function TranscriptRecovery({
               </>
             )}
           </Button>
+          )}
           <Button
             onClick={handleRecover}
             disabled={!selectedMeetingId || isRecovering || isDeleting}

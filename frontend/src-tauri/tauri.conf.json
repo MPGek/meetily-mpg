@@ -66,6 +66,8 @@
                         "notification:allow-is-permission-granted",
                         "updater:default",
                         "process:default",
+                        "dialog:allow-confirm",
+                        "dialog:allow-message",
                         {
                             "identifier": "fs:scope",
                             "allow": [
