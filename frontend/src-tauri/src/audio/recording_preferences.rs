@@ -20,9 +20,16 @@ pub struct RecordingPreferences {
     pub preferred_mic_device: Option<String>,
     #[serde(default)]
     pub preferred_system_device: Option<String>,
+    /// Record silence on the mic while the call is muted (mic-mute-gate D6).
+    #[serde(default = "default_true")]
+    pub respect_call_mute: bool,
     #[cfg(target_os = "macos")]
     #[serde(default)]
     pub system_audio_backend: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for RecordingPreferences {
@@ -33,6 +40,7 @@ impl Default for RecordingPreferences {
             file_format: "mp4".to_string(),
             preferred_mic_device: None,
             preferred_system_device: None,
+            respect_call_mute: true,
             #[cfg(target_os = "macos")]
             system_audio_backend: Some("coreaudio".to_string()),
         }
@@ -382,5 +390,18 @@ pub async fn get_audio_backend_info() -> Result<Vec<BackendInfo>, String> {
             name: "ScreenCaptureKit".to_string(),
             description: "Default system audio capture".to_string(),
         }])
+    }
+}
+
+#[cfg(test)]
+mod call_mute_pref_tests {
+    use super::RecordingPreferences;
+
+    #[test]
+    fn respect_call_mute_defaults_to_on_for_old_files() {
+        let old = serde_json::json!({ "save_folder": "C:/rec", "auto_save": true, "file_format": "mp4" });
+        let prefs: RecordingPreferences = serde_json::from_value(old).unwrap();
+        assert!(prefs.respect_call_mute);
+        assert!(RecordingPreferences::default().respect_call_mute);
     }
 }

@@ -23,7 +23,8 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
     auto_save: true,
     file_format: 'mp4',
     preferred_mic_device: null,
-    preferred_system_device: null
+    preferred_system_device: null,
+    respect_call_mute: true
   });
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -77,6 +78,12 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
     await Analytics.track('auto_save_recording_toggled', {
       enabled: enabled.toString()
     });
+  };
+
+  const handleCallMuteToggle = async (enabled: boolean) => {
+    const newPreferences = { ...preferences, respect_call_mute: enabled };
+    setPreferences(newPreferences);
+    await savePreferences(newPreferences);
   };
 
   const handleDeviceChange = async (devices: SelectedDevices) => {
@@ -213,6 +220,21 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
           </div>
         </div>
       )}
+
+      {/* Call mute gate (mic-mute-gate) */}
+      <div className="flex items-center justify-between p-4 border rounded-lg">
+        <div className="flex-1">
+          <div className="font-medium">Do not record my microphone while I am muted in a call</div>
+          <div className="text-sm text-gray-600">
+            Follows the call&apos;s mute button in the Windows taskbar (for example Microsoft Teams). Applies from the next recording.
+          </div>
+        </div>
+        <Switch
+          checked={preferences.respect_call_mute}
+          onCheckedChange={handleCallMuteToggle}
+          disabled={saving}
+        />
+      </div>
 
       {/* Recording Notification Toggle */}
       <div className="flex items-center justify-between p-4 border rounded-lg">

@@ -142,6 +142,18 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Call mute state shown on the MIC status line (mic-mute-gate D4).
+#[derive(Debug, Clone, Serialize)]
+pub struct MicMute {
+    pub state: crate::audio::meeting_ui::call_mute::MuteState,
+    pub app: Option<String>,
+}
+
+pub fn mic_mute() -> MicMute {
+    use crate::audio::meeting_ui::call_mute;
+    MicMute { state: call_mute::state(), app: call_mute::app() }
+}
+
 /// One channel's buffer fills, voice-activity counters and input level.
 #[derive(Debug, Default)]
 pub struct ChannelPipelineStats {
@@ -563,6 +575,18 @@ pub(crate) static TELEMETRY_TEST_LOCK: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mic_mute_is_reported_for_the_status_block() {
+        use crate::audio::meeting_ui::call_mute::MuteState;
+        // No watcher runs in tests, so the live value is unknown.
+        assert_eq!(mic_mute().state, MuteState::Unknown);
+        let muted = MicMute { state: MuteState::Muted, app: Some("Microsoft Teams".into()) };
+        assert_eq!(
+            serde_json::to_value(muted).unwrap(),
+            serde_json::json!({ "state": "muted", "app": "Microsoft Teams" })
+        );
+    }
 
     #[test]
     fn gated_buffer_reports_fraction_and_fired() {

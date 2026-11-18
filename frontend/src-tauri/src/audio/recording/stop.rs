@@ -58,6 +58,8 @@ pub async fn stop_recording<R: Runtime>(
     };
 
     let (stop_result, manager_for_cleanup) = stop_result;
+    // No more mic chunks arrive, so the gate state is no longer needed.
+    crate::audio::meeting_ui::call_mute::stop_for_recording();
 
     match stop_result {
         Ok(_) => {

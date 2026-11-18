@@ -24,6 +24,19 @@ use crate::audio::{default_output_device, parse_audio_device, RecordingManager};
 
 /// Tell the user when the start fell back from an unavailable requested or
 /// preferred mic to the system default (design D6).
+/// Follow the call's mute state for this recording (mic-mute-gate D2): any
+/// diarization mode, Windows only, when the preference is on.
+fn start_call_mute_gate(enabled: bool, session: &Arc<crate::audio::recording_state::RecordingState>) {
+    if enabled && cfg!(target_os = "windows") {
+        let clock_state = session.clone();
+        crate::audio::meeting_ui::call_mute::start_for_recording(Arc::new(move || {
+            clock_state.get_recording_duration().unwrap_or(0.0)
+        }));
+    } else {
+        crate::audio::meeting_ui::teams::observer::session_log("Recording started: call mute gate is off");
+    }
+}
+
 fn notify_mic_unavailable_at_start<R: Runtime>(app: &AppHandle<R>, resolved: &ResolvedMic) {
     if let Some(previous) = &resolved.fell_back_from {
         UserEvent::MicDeviceSwitched(MicDeviceSwitchedPayload {
@@ -79,15 +92,16 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     let mut manager = RecordingManager::new();
 
     // Load recording preferences to get auto_save AND device preferences
-    let (auto_save, preferred_mic_name, preferred_system_name) =
+    let (auto_save, preferred_mic_name, preferred_system_name, respect_call_mute) =
         match crate::audio::recording_preferences::load_recording_preferences(&app).await {
             Ok(prefs) => {
-                info!("📋 Loaded recording preferences: auto_save={}, preferred_mic={:?}, preferred_system={:?}",
-                      prefs.auto_save, prefs.preferred_mic_device, prefs.preferred_system_device);
+                info!("📋 Loaded recording preferences: auto_save={}, preferred_mic={:?}, preferred_system={:?}, respect_call_mute={}",
+                      prefs.auto_save, prefs.preferred_mic_device, prefs.preferred_system_device, prefs.respect_call_mute);
                 (
                     prefs.auto_save,
                     prefs.preferred_mic_device,
                     prefs.preferred_system_device,
+                    prefs.respect_call_mute,
                 )
             }
             Err(e) => {
@@ -95,7 +109,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
                     "Failed to load recording preferences, using defaults: {}",
                     e
                 );
-                (true, None, None)
+                (true, None, None, true)
             }
         };
 
@@ -191,6 +205,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     // The session's device events go to its recovery processor.
     let device_events = manager.take_device_event_receiver();
     let session = manager.get_state().clone();
+    start_call_mute_gate(respect_call_mute, &session);
 
     // Store the manager globally to keep it alive
     {
@@ -338,15 +353,16 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     // Load recording preferences to resolve devices and the auto-save setting.
     // The settings page persists the user's device choices here; they serve as
     // the fallback when the frontend does not send an explicit device name.
-    let (auto_save, preferred_mic_name, preferred_system_name) =
+    let (auto_save, preferred_mic_name, preferred_system_name, respect_call_mute) =
         match crate::audio::recording_preferences::load_recording_preferences(&app).await {
             Ok(prefs) => {
-                info!("📋 Loaded recording preferences: auto_save={}, preferred_mic={:?}, preferred_system={:?}",
-                      prefs.auto_save, prefs.preferred_mic_device, prefs.preferred_system_device);
+                info!("📋 Loaded recording preferences: auto_save={}, preferred_mic={:?}, preferred_system={:?}, respect_call_mute={}",
+                      prefs.auto_save, prefs.preferred_mic_device, prefs.preferred_system_device, prefs.respect_call_mute);
                 (
                     prefs.auto_save,
                     prefs.preferred_mic_device,
                     prefs.preferred_system_device,
+                    prefs.respect_call_mute,
                 )
             }
             Err(e) => {
@@ -354,7 +370,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
                     "Failed to load recording preferences, using defaults: {}",
                     e
                 );
-                (true, None, None)
+                (true, None, None, true)
             }
         };
 
@@ -439,6 +455,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     // The session's device events go to its recovery processor.
     let device_events = manager.take_device_event_receiver();
     let session = manager.get_state().clone();
+    start_call_mute_gate(respect_call_mute, &session);
 
     // Started only now that recording time 0 exists, and clocked by the same
     // state transcript times come from (teams-ui-speaker-names D1). The engine

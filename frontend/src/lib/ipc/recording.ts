@@ -139,6 +139,8 @@ export interface RecordingPreferences {
   file_format: string;
   preferred_mic_device: string | null;
   preferred_system_device: string | null;
+  /** Record silence on the mic while muted in a call (Windows; default on). */
+  respect_call_mute: boolean;
   /** Only present on macOS builds. */
   system_audio_backend?: string | null;
 }
@@ -258,10 +260,17 @@ export interface ChannelPipelineFill {
   level: AudioLevel;
 }
 
+/** Call mute state of the microphone (mic-mute-gate). */
+export interface MicMute {
+  state: 'unknown' | 'unmuted' | 'muted';
+  app: string | null;
+}
+
 export interface PipelineStatus {
   sample_rate: number;
   mic: ChannelPipelineFill;
   sys: ChannelPipelineFill;
+  mic_mute: MicMute;
 }
 
 export interface VadActivity {
