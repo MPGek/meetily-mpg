@@ -163,6 +163,15 @@ mod windows_impl {
 
     const TICK: Duration = Duration::from_millis(100);
     const FIND_EVERY: Duration = Duration::from_secs(1);
+    /// Search again this often while a button is held: on 2026-11-27 the held
+    /// button read "Unmuted" once and never changed for a whole call while the
+    /// user muted and unmuted, so the tray had moved on to another element.
+    const REFRESH_EVERY: Duration = Duration::from_secs(5);
+
+    /// Whether to search the tray this tick, given the time since the last search.
+    fn search_due(holding: bool, since_last: Option<Duration>) -> bool {
+        since_last.map_or(true, |d| d >= if holding { REFRESH_EVERY } else { FIND_EVERY })
+    }
 
     unsafe fn class_condition(auto: &IUIAutomation, class: &str) -> windows::core::Result<IUIAutomationCondition> {
         let mut v = VARIANT::default();
@@ -261,16 +270,24 @@ mod windows_impl {
         let (mut logged_missing, mut logged_unparsed) = (false, false);
         while !stop.load(Ordering::Relaxed) {
             let tick = Instant::now();
-            if button.is_none() && last_find.map_or(true, |at| tick - at >= FIND_EVERY) {
+            if search_due(button.is_some(), last_find.map(|at| tick - at)) {
                 last_find = Some(tick);
                 finds += 1;
                 match unsafe { tray.find() } {
-                    Ok(Ok(el)) => button = Some(el),
-                    Ok(Err(others)) if !logged_missing => {
-                        session_log(&format!("Call mute: no tray microphone button (other tray buttons: {})", others.join(" | ")));
-                        logged_missing = true;
+                    Ok(Ok(el)) => {
+                        let same = button.as_ref().map(|held| unsafe { tray.auto.CompareElements(held, &el) }.map_or(false, |b| b.as_bool()));
+                        if same == Some(false) {
+                            session_log("Call mute: the tray microphone button was replaced; reading the new one");
+                        }
+                        button = Some(el);
                     }
-                    Ok(Err(_)) => {}
+                    Ok(Err(others)) => {
+                        button = None;
+                        if !logged_missing {
+                            session_log(&format!("Call mute: no tray microphone button (other tray buttons: {})", others.join(" | ")));
+                            logged_missing = true;
+                        }
+                    }
                     Err(e) => session_log(&format!("Call mute: tray search failed: {}", e)),
                 }
                 find_ms += tick.elapsed().as_millis();
@@ -324,6 +341,21 @@ mod windows_impl {
             finds,
             if finds > 0 { find_ms / finds as u128 } else { 0 },
         ));
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn searches_each_second_without_a_button_and_refreshes_a_held_one() {
+            let s = Duration::from_secs;
+            assert!(search_due(false, None) && search_due(true, None), "the first tick searches");
+            assert!(search_due(false, Some(s(1))));
+            assert!(!search_due(true, Some(s(1))), "a held button is not searched every second");
+            assert!(!search_due(true, Some(Duration::from_millis(4900))));
+            assert!(search_due(true, Some(s(5))), "a held button is searched again");
+        }
     }
 }
 
