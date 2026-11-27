@@ -144,7 +144,7 @@ mod live_check {
 #[cfg(target_os = "windows")]
 mod windows_impl {
     use super::super::activity::TeamsActivity;
-    use super::super::names::{parse_tile_in, TileContext, TileInfo};
+    use super::super::names::{normalize_name, one_on_one_name, parse_tile_in, TileContext, TileInfo};
     use super::{Clock, ObserverStats};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -179,6 +179,9 @@ mod windows_impl {
         info: TileInfo,
         /// Live element: the speaking query runs inside it each tick.
         el: IUIAutomationElement,
+        /// The other person of a 1:1 call. Teams draws no speaking indicator
+        /// there (probe, 2026-11-27), and all system audio is theirs anyway.
+        one_on_one: bool,
     }
 
     struct Uia {
@@ -309,6 +312,7 @@ mod windows_impl {
             // menu items, so any Teams language reads (design D5).
             let names: Vec<&str> = items.iter().map(|(raw, _)| raw.as_str()).collect();
             let ctx = TileContext::from_names(&names);
+            let other = win.CurrentName().ok().and_then(|t| one_on_one_name(&t.to_string()));
             let mut contexts = self.contexts.borrow_mut();
             if contexts.get(&(hwnd.0 as isize)) != Some(&ctx) {
                 for raw in &names {
@@ -317,22 +321,30 @@ mod windows_impl {
                 contexts.insert(hwnd.0 as isize, ctx.clone());
             }
             for (raw, el) in items {
-                if !ctx.is_tile(&raw) {
+                // In a 1:1 call with the other camera off, the person is a
+                // menu item named just like the window (probe, 2026-11-27).
+                let bare = !ctx.is_tile(&raw) && other.as_deref() == Some(normalize_name(&raw).as_str());
+                if !ctx.is_tile(&raw) && !bare {
                     if diag.not_tiles.len() < 4 && !raw.is_empty() {
                         diag.not_tiles.push(clip(&raw, 80));
                     }
                     continue;
                 }
                 if !parsed.contains_key(&raw) {
-                    let mut texts = Vec::new();
-                    if let Ok(found_texts) = el.FindAllBuildCache(TreeScope_Subtree, &self.texts, &self.name_cache) {
-                        for k in 0..found_texts.Length().unwrap_or(0) {
-                            if let Ok(name) = found_texts.GetElement(k).and_then(|t| t.CachedName()) {
-                                texts.push(name.to_string());
+                    let info = if bare {
+                        Some(TileInfo { name: normalize_name(&raw), unmuted: true, is_self: false })
+                    } else {
+                        let mut texts = Vec::new();
+                        if let Ok(found_texts) = el.FindAllBuildCache(TreeScope_Subtree, &self.texts, &self.name_cache) {
+                            for k in 0..found_texts.Length().unwrap_or(0) {
+                                if let Ok(name) = found_texts.GetElement(k).and_then(|t| t.CachedName()) {
+                                    texts.push(name.to_string());
+                                }
                             }
                         }
-                    }
-                    let Some(info) = parse_tile_in(&ctx, &raw, &texts) else {
+                        parse_tile_in(&ctx, &raw, &texts)
+                    };
+                    let Some(info) = info else {
                         if diag.not_tiles.len() < 4 {
                             diag.not_tiles.push(format!("unparsed: {}", clip(&raw, 80)));
                         }
@@ -350,7 +362,11 @@ mod windows_impl {
                     }
                     parsed.insert(raw.clone(), info);
                 }
-                out.push(Tile { info: parsed[&raw].clone(), el });
+                out.push(Tile { info: parsed[&raw].clone(), el, one_on_one: false });
+            }
+            let mut remote = out.iter_mut().filter(|t| !t.info.is_self);
+            if let (Some(only), None) = (remote.next(), remote.next()) {
+                only.one_on_one = other.as_deref() == Some(only.info.name.as_str());
             }
             Ok(out)
         }
@@ -436,6 +452,9 @@ mod windows_impl {
         if let Some((_, t)) = call {
             let names: Vec<String> = t.iter().map(|t| format!("{}{}{}", t.info.name, if t.info.is_self { " (you)" } else { "" }, if t.info.unmuted { "" } else { " (muted)" })).collect();
             line += &format!("; participants: {}", names.join(", "));
+            if t.iter().any(|t| t.one_on_one) {
+                line += "; 1:1 call: all system audio is the other person";
+            }
         }
         super::session_log(&line);
     }
@@ -492,7 +511,7 @@ mod windows_impl {
             let observed = call.as_ref().and_then(|(_, tiles)| {
                 let mut out = Vec::new();
                 for tile in tiles.iter().filter(|t| !t.info.is_self) {
-                    match unsafe { uia.is_speaking(tile) } {
+                    match if tile.one_on_one { Ok(true) } else { unsafe { uia.is_speaking(tile) } } {
                         Ok(speaking) => out.push((tile.info.name.clone(), tile.info.unmuted, speaking)),
                         Err(_) => {
                             st.uia_errors += 1;

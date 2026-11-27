@@ -169,6 +169,15 @@ pub fn normalize_name(raw: &str) -> String {
     name
 }
 
+/// The person a 1:1 call window is named after: Teams titles it
+/// "<their name> | <org> | <account> | Microsoft Teams" (probe, 2026-11-27).
+/// For any other window this is its subject, which matches no tile.
+pub fn one_on_one_name(window_title: &str) -> Option<String> {
+    let (first, _) = window_title.split_once(" | ")?;
+    let name = normalize_name(first);
+    (!name.is_empty()).then_some(name)
+}
+
 /// The "Lastname, Firstname" spelling of a normalised "Firstname Lastname"
 /// (last word moved to the front), for finding a registry speaker stored the
 /// way Teams writes it. None for a one-word name.
@@ -344,6 +353,14 @@ mod tests {
         assert_eq!(normalize_name("a, b, c"), "a, b, c", "only a single comma reorders");
         assert_eq!(lastname_first("Gregory Piskun").as_deref(), Some("Piskun, Gregory"));
         assert_eq!(lastname_first("Echo"), None);
+    }
+
+    #[test]
+    fn a_one_on_one_window_is_named_after_the_other_person() {
+        assert_eq!(one_on_one_name("Alexander Shingel | VENTION INC | a@b.com | Microsoft Teams").as_deref(), Some("Alexander Shingel"));
+        assert_eq!(one_on_one_name("Piskun, Gregory | VENTION INC | a@b.com | Microsoft Teams").as_deref(), Some("Gregory Piskun"));
+        assert_eq!(one_on_one_name("Microsoft Teams"), None);
+        assert_eq!(one_on_one_name(" | VENTION INC"), None);
     }
 
     #[test]
