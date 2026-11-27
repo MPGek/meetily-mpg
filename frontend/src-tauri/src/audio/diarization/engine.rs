@@ -611,6 +611,14 @@ impl DiarizationEngine {
                     meeting_id, e
                 ));
             }
+            // Solo Teams speech becomes voiceprints before rows are named from
+            // their own audio, so this meeting's rows can match it (teams-solo-voiceprints D4).
+            if let Err(e) = super::persist::teams::enroll_teams_solo(pool, &meeting_id, &session_data.sys_embeddings).await {
+                crate::audio::meeting_ui::teams::observer::session_log(&format!(
+                    "Teams voiceprints not enrolled for {}: {}",
+                    meeting_id, e
+                ));
+            }
         }
 
         // Then name each row from its own audio, so a cluster that merged
@@ -1157,6 +1165,67 @@ mod tests {
         assert_eq!(ids.len(), 2, "the row was cut in two");
         assert_eq!(shown(ids[0].clone()).await, (Some("Ivan".into()), Some("teams".into())));
         assert_eq!(shown(ids[1].clone()).await, (Some("Marina".into()), Some("teams".into())));
+
+        // teams-solo-voiceprints 2.3: Ivan speaks alone over 0-20 s, then the
+        // call window is gone. His solo audio is enrolled before rows are
+        // named by voice, so his later row in another cluster is named Ivan.
+        let voice = |x: f32| -> Vec<f32> { (0..192).map(|i| if i == 0 { 1.0 } else if i == 1 { x } else { 0.0 }).collect() };
+        let voiced = |m: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query("INSERT INTO meetings (id, title, created_at, updated_at) VALUES (?, 'M', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+                    .bind(m)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                for (id, cluster, a, b) in [("solo", "SPEAKER_00", 0.0, 20.0), ("gone", "SPEAKER_01", 40.0, 50.0)] {
+                    sqlx::query(
+                        "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, speaker, audio_start_time, audio_end_time, source_device)
+                         VALUES (?, ?, 'text', '2026-01-01T00:00:00Z', ?, ?, ?, 'System')",
+                    )
+                    .bind(format!("{m}-{id}"))
+                    .bind(m)
+                    .bind(cluster)
+                    .bind(a)
+                    .bind(b)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                }
+            }
+        };
+        let voiced_session = |live_bindings: std::collections::HashMap<String, String>| {
+            let mut s = session(live_bindings);
+            s.teams_activity = vec![speak("Ivan", 0.0, 20.0)];
+            s.sys_embeddings = vec![(2.0, 5.0, voice(0.0)), (8.0, 11.0, voice(0.05)), (12.0, 15.0, voice(0.1)), (41.0, 44.0, voice(0.02))];
+            s
+        };
+        voiced("m-voice").await;
+        *ONLINE_SESSION_DATA.lock_or_recover() = Some(voiced_session(Default::default()));
+        DiarizationEngine::persist_session(&pool, "m-voice".into()).await.unwrap();
+        assert_eq!(shown("m-voice-gone".into()).await, (Some("Ivan".into()), Some("auto".into())));
+        let ivan_teams: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM speaker_embeddings se JOIN speakers s ON s.id = se.speaker_id
+             WHERE s.name = 'Ivan' AND se.from_teams = 1 AND se.meeting_id = 'm-voice'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(ivan_teams, 3, "the three solo chunks, not the one at 41 s");
+
+        // A live rename of the solo cluster wins: Ivan keeps no voiceprint from it.
+        voiced("m-rename").await;
+        *ONLINE_SESSION_DATA.lock_or_recover() =
+            Some(voiced_session([("SPEAKER_00".to_string(), greg.id.clone())].into_iter().collect()));
+        DiarizationEngine::persist_session(&pool, "m-rename".into()).await.unwrap();
+        let ivan_from_renamed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM speaker_embeddings se JOIN speakers s ON s.id = se.speaker_id
+             WHERE s.name = 'Ivan' AND se.meeting_id = 'm-rename' AND se.cluster_label = 'SPEAKER_00'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(ivan_from_renamed, 0);
     }
 
     /// A live correction must never be silently dropped: with no session

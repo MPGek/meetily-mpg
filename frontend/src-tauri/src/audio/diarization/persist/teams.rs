@@ -254,11 +254,16 @@ async fn cached_system_embeddings(pool: &SqlitePool, meeting_id: &str) -> Result
 }
 
 /// Each participant's own audio in this meeting (D4b): embeddings lying
-/// mostly inside that participant's single-speaker stretches, longest first.
-fn meeting_local_prototypes(timeline: &Timeline, embeddings: &[SysEmbedding], ids: &HashMap<String, String>) -> Vec<Prototype> {
-    let Some(end) = embeddings.iter().map(|(_, b, _)| *b as f64).reduce(f64::max) else { return Vec::new() };
+/// mostly inside that participant's single-speaker stretches, for the
+/// participants `keep` accepts.
+fn solo_embeddings<'a>(
+    timeline: &Timeline,
+    embeddings: &'a [SysEmbedding],
+    keep: impl Fn(&str) -> bool,
+) -> HashMap<String, Vec<&'a SysEmbedding>> {
+    let Some(end) = embeddings.iter().map(|(_, b, _)| *b as f64).reduce(f64::max) else { return HashMap::new() };
     let solo: Vec<_> = timeline.partition(0.0, end).into_iter().filter(|s| s.speakers.len() == 1).collect();
-    let mut per: HashMap<&str, Vec<&SysEmbedding>> = HashMap::new();
+    let mut per: HashMap<String, Vec<&SysEmbedding>> = HashMap::new();
     for e in embeddings {
         let len = e.1 - e.0;
         if len <= 0.0 {
@@ -266,22 +271,93 @@ fn meeting_local_prototypes(timeline: &Timeline, embeddings: &[SysEmbedding], id
         }
         for s in &solo {
             let inside = (s.end.min(e.1 as f64) - s.start.max(e.0 as f64)) as f32;
-            if inside >= LOCAL_MIN_INSIDE * len && ids.contains_key(&s.speakers[0]) {
-                per.entry(s.speakers[0].as_str()).or_default().push(e);
+            if inside >= LOCAL_MIN_INSIDE * len && keep(&s.speakers[0]) {
+                per.entry(s.speakers[0].clone()).or_default().push(e);
                 break;
             }
         }
     }
+    per
+}
+
+/// Meeting-local prototypes per candidate (D4b): their solo audio, longest first.
+fn meeting_local_prototypes(timeline: &Timeline, embeddings: &[SysEmbedding], ids: &HashMap<String, String>) -> Vec<Prototype> {
     let mut out = Vec::new();
-    for (name, mut list) in per {
+    for (name, mut list) in solo_embeddings(timeline, embeddings, |n| ids.contains_key(n)) {
         list.sort_by(|a, b| (b.1 - b.0).total_cmp(&(a.1 - a.0)));
         out.extend(list.into_iter().take(MAX_LOCAL_PROTOTYPES).map(|(_, _, v)| Prototype {
-            speaker_id: ids[name].clone(),
+            speaker_id: ids[&name].clone(),
             channel: "system".into(),
             embedding: v.clone(),
         }));
     }
     out
+}
+
+/// Enroll each participant's solo audio (D4b selection) as their voiceprints,
+/// marked as from Teams (teams-solo-voiceprints D2/D4). Called once, at a live
+/// recording's stop, before rows are named from their own audio, so those rows
+/// can already match it. An embedding takes the cluster of the system row it
+/// overlaps most; one under no row is skipped. Meeting rooms enroll nothing.
+/// Returns (enrolled, left out by the coherence guard).
+pub(crate) async fn enroll_teams_solo(
+    pool: &SqlitePool,
+    meeting_id: &str,
+    sys_embeddings: &[SysEmbedding],
+) -> Result<(usize, usize), String> {
+    let activity = ensure_activity(pool, meeting_id).await?;
+    if activity.is_empty() {
+        return Ok((0, 0));
+    }
+    let timeline = Timeline::from_rows(&activity, None);
+    let rows: Vec<(String, f64, f64)> = SpeakerRepository::list_system_rows(pool, meeting_id)
+        .await
+        .map_err(|e| format!("Failed to list system rows: {}", e))?
+        .into_iter()
+        .filter_map(|(_, cluster, start, end)| Some((cluster?, start?, end?)))
+        .collect();
+    let rooms: Vec<String> = sqlx::query_scalar("SELECT id FROM speakers WHERE is_room = 1")
+        .fetch_all(pool)
+        .await
+        .map_err(|e| format!("Failed to load meeting rooms: {}", e))?;
+
+    let (mut enrolled, mut dropped) = (0, 0);
+    for (participant, embeddings) in solo_embeddings(&timeline, sys_embeddings, |_| true) {
+        let mut per_cluster: HashMap<&str, Vec<SysEmbedding>> = HashMap::new();
+        for e in embeddings {
+            let best = rows
+                .iter()
+                .map(|(cluster, a, b)| (cluster, b.min(e.1 as f64) - a.max(e.0 as f64)))
+                .filter(|(_, overlap)| *overlap > 0.0)
+                .max_by(|x, y| x.1.total_cmp(&y.1));
+            if let Some((cluster, _)) = best {
+                per_cluster.entry(cluster.as_str()).or_default().push(e.clone());
+            }
+        }
+        if per_cluster.is_empty() {
+            continue;
+        }
+        let speaker_id = registry_speaker_for(pool, &participant)
+            .await
+            .map_err(|e| format!("Failed to map Teams participant '{}': {}", participant, e))?;
+        if rooms.contains(&speaker_id) {
+            continue;
+        }
+        for (cluster, list) in per_cluster {
+            let out = SpeakerRepository::enroll_embeddings_from_buffer_outcome(
+                pool, &speaker_id, "system", &list, (0.0, f32::MAX), meeting_id, cluster, true,
+            )
+            .await
+            .map_err(|e| format!("Failed to enroll Teams voiceprints of '{}': {}", participant, e))?;
+            enrolled += out.enrolled;
+            dropped += out.dropped;
+        }
+    }
+    crate::audio::meeting_ui::teams::observer::session_log(&format!(
+        "Teams voiceprints for {}: {} enrolled, {} left out as incoherent",
+        meeting_id, enrolled, dropped
+    ));
+    Ok((enrolled, dropped))
 }
 
 /// The registry speaker for a normalised Teams name ("Gregory Piskun"):
@@ -768,6 +844,63 @@ mod tests {
         assert_eq!(teams_name(&pool, "ov").await.0, None);
     }
 
+    /// (speaker, cluster, start) of the meeting's Teams voiceprints, in time order.
+    async fn teams_voiceprints(pool: &SqlitePool) -> Vec<(String, String, f64)> {
+        sqlx::query_as(
+            "SELECT s.name, se.cluster_label, se.audio_start_time FROM speaker_embeddings se
+             JOIN speakers s ON s.id = se.speaker_id WHERE se.from_teams = 1 ORDER BY se.audio_start_time",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn solo_speech_under_a_row_becomes_teams_voiceprints() {
+        let pool = setup_pool().await;
+        let mut embs = overlap_meeting(&pool).await;
+        // Inside Ivan's solo stretch but under no transcript row.
+        embs.push((18.5, 19.5, vec![1.0, 0.0, 0.0, 0.0]));
+
+        assert_eq!(enroll_teams_solo(&pool, "m1", &embs).await.unwrap(), (4, 0));
+        let s = |n: &str, c: &str, a: f64| (n.to_string(), c.to_string(), a);
+        assert_eq!(
+            teams_voiceprints(&pool).await,
+            vec![s("Ivan", "SPEAKER_00", 4.0), s("Ivan", "SPEAKER_00", 10.0), s("Marina", "SPEAKER_01", 24.0), s("Marina", "SPEAKER_01", 30.0)],
+            "nothing from the overlap at 42 s or from the row-less audio at 18.5 s"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_meeting_room_enrolls_no_teams_voiceprints() {
+        let pool = setup_pool().await;
+        let embs = overlap_meeting(&pool).await;
+        room(&pool, "Marina").await;
+        enroll_teams_solo(&pool, "m1", &embs).await.unwrap();
+        assert!(teams_voiceprints(&pool).await.iter().all(|(name, _, _)| name == "Ivan"));
+    }
+
+    #[tokio::test]
+    async fn a_one_to_one_call_enrolls_the_other_person() {
+        let pool = setup_pool().await;
+        row(&pool, "r1", "SPEAKER_00", 0.0, 30.0, "System").await;
+        // A 1:1 call records the other person as speaking for the whole call.
+        SpeakerRepository::write_teams_activity(&pool, "m1", &[speak("Alexander Shingel", 0.0, 30.0)]).await.unwrap();
+        let embs: Vec<SysEmbedding> = vec![(5.0, 8.0, vec![1.0, 0.0, 0.0, 0.0]), (12.0, 15.0, vec![0.9, 0.1, 0.0, 0.0])];
+        assert_eq!(enroll_teams_solo(&pool, "m1", &embs).await.unwrap(), (2, 0));
+        assert_eq!(teams_voiceprints(&pool).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn rematch_and_offline_passes_enroll_nothing() {
+        let pool = setup_pool().await;
+        let embs = overlap_meeting(&pool).await;
+        attribute_from_teams_with(&pool, "m1", Some(&embs)).await.unwrap();
+        attribute_from_teams(&pool, "m1").await.unwrap();
+        crate::audio::diarization::persist::clusters::refresh_transcript_row_matches(&pool, "m1").await.unwrap();
+        assert!(teams_voiceprints(&pool).await.is_empty());
+    }
+
     /// Give meeting m1 a fresh folder on disk.
     async fn with_folder(pool: &SqlitePool) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("teams-meeting-{}", uuid::Uuid::new_v4()));
@@ -886,6 +1019,65 @@ mod tests {
                 "{label}: system rows {}, Teams-named {} ({} s), overlap rows {} (decided {}), single rows with both names {} (agree {})",
                 s.0, s.1, s.6, s.2, s.3, s.4, s.5
             );
+        }
+    }
+
+    /// teams-solo-voiceprints 4.1: enroll a real meeting's solo Teams audio on
+    /// a DB copy, from its cached system embeddings (the stop path uses the
+    /// full session buffer), and report per participant how many voiceprints
+    /// were added and how many best-match another registry speaker's earlier
+    /// voiceprints at or above the recognition threshold.
+    /// `MEETILY_VERIFY_DB=<copy> MEETILY_VERIFY_MEETING=<id> cargo test --lib
+    /// replay_teams_solo_voiceprints_on_a_real_meeting -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn replay_teams_solo_voiceprints_on_a_real_meeting() {
+        let (Ok(db), Ok(m)) = (std::env::var("MEETILY_VERIFY_DB"), std::env::var("MEETILY_VERIFY_MEETING")) else {
+            eprintln!("skipping: set MEETILY_VERIFY_DB (a copy!) and MEETILY_VERIFY_MEETING");
+            return;
+        };
+        let pool = SqlitePoolOptions::new().max_connections(1).connect(&format!("sqlite:{db}")).await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        sqlx::query("UPDATE meetings SET folder_path = NULL WHERE id = ?").bind(&m).execute(&pool).await.unwrap();
+        // Earlier voiceprints, before this meeting's Teams audio joins them.
+        let before: Vec<Prototype> = SpeakerRepository::load_prototypes(&pool, None, crate::audio::embedder::ENHANCED_MODEL_TAG)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(Prototype::from)
+            .collect();
+        let embs = cached_system_embeddings(&pool, &m).await.unwrap();
+        let (enrolled, dropped) = enroll_teams_solo(&pool, &m, &embs).await.unwrap();
+        eprintln!("cached system embeddings {}, enrolled {enrolled}, left out as incoherent {dropped}", embs.len());
+
+        let added: Vec<(String, String, Vec<u8>)> = sqlx::query_as(
+            "SELECT se.speaker_id, s.name, se.embedding FROM speaker_embeddings se JOIN speakers s ON s.id = se.speaker_id
+             WHERE se.from_teams = 1 AND se.meeting_id = ? ORDER BY s.name",
+        )
+        .bind(&m)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let threshold = crate::audio::embedder::TITANET_RECOGNITION_THRESHOLD;
+        let names: HashMap<String, String> =
+            SpeakerRepository::list_speakers(&pool).await.unwrap().into_iter().map(|s| (s.id, s.name)).collect();
+        let mut per: std::collections::BTreeMap<String, (usize, usize, Vec<String>)> = Default::default();
+        for (owner, name, bytes) in added {
+            let v = crate::database::models::bytes_to_embedding(&bytes);
+            let best = before
+                .iter()
+                .map(|p| (p.speaker_id.as_str(), cosine_similarity(&v, &p.embedding)))
+                .max_by(|a, b| a.1.total_cmp(&b.1));
+            let e = per.entry(name).or_default();
+            e.0 += 1;
+            match best {
+                Some((who, s)) if s >= threshold && who == owner => e.1 += 1,
+                Some((who, s)) if s >= threshold => e.2.push(format!("{} {:.2}", names.get(who).map_or("?", |n| n.as_str()), s)),
+                _ => {}
+            }
+        }
+        for (name, (n, same, other)) in per {
+            eprintln!("{name}: {n} enrolled, best match >= {threshold}: self {same}, someone else {} {:?}", other.len(), other);
         }
     }
 

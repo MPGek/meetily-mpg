@@ -189,9 +189,9 @@ export function useVoiceprintActions() {
     }
   };
 
-  const handleVerifySpeaker = async (speakerId: string) => {
+  const handleVerifySpeaker = async (speakerId: string, teamsOnly = false) => {
     try {
-      await verifySpeaker({ speakerId });
+      await verifySpeaker({ speakerId, teamsOnly });
       await load();
     } catch (e) {
       setError(String(e));

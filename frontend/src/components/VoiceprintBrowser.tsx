@@ -238,6 +238,11 @@ export default function VoiceprintBrowser() {
                         {sp.unverified_count} new
                       </span>
                     )}
+                    {sp.teams_unverified_count > 0 && (
+                      <span className="text-xs px-1.5 py-0.5 bg-indigo-100 text-indigo-800 rounded" title="Unverified voiceprints taken from Teams">
+                        {sp.teams_unverified_count} from Teams
+                      </span>
+                    )}
                     {(sp.suspect_count ?? 0) > 0 && (
                       <span className="text-xs px-1.5 py-0.5 bg-red-100 text-red-700 rounded" title="Prototypes that look foreign to this speaker">
                         {sp.suspect_count} suspect
@@ -254,6 +259,15 @@ export default function VoiceprintBrowser() {
                     >
                       Verify all
                     </button>
+                    {sp.teams_unverified_count > 0 && (
+                      <button
+                        onClick={() => handleVerifySpeaker(sp.speaker_id, true)}
+                        className="text-xs px-2 py-1 bg-indigo-100 rounded"
+                        title="Mark only the voiceprints taken from Teams as verified"
+                      >
+                        Verify all Teams
+                      </button>
+                    )}
                     <button onClick={() => setPicker({ mode: 'replace', sourceId: sp.speaker_id, sourceName: sp.speaker_name })} className="text-xs px-2 py-1 bg-amber-100 rounded">
                       Replace speaker across meetings
                     </button>
@@ -294,6 +308,11 @@ export default function VoiceprintBrowser() {
                             </td>
                             <td>{row.audio_start_time != null && row.audio_end_time != null ? `${row.audio_start_time.toFixed(1)}–${row.audio_end_time.toFixed(1)}s` : '—'}</td>
                             <td className="flex gap-1 py-1 flex-wrap items-center">
+                              {row.from_teams === 1 && (
+                                <span className="px-1.5 py-0.5 text-xs rounded bg-indigo-100 text-indigo-800" title="Taken from speech where Teams showed only this person speaking">
+                                  Teams
+                                </span>
+                              )}
                               {suspectBadge(row) && (
                                 <span
                                   className={`px-1.5 py-0.5 text-xs rounded ${suspectBadge(row) === 'suspect' ? 'bg-red-100 text-red-700' : 'bg-gray-100 text-gray-500'}`}

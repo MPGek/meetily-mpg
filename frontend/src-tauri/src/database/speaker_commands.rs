@@ -450,14 +450,16 @@ pub async fn verify_voiceprint(
         .map_err(|e| format!("Failed to verify voiceprint: {}", e))
 }
 
-/// Mark every prototype of a speaker as verified. Returns rows updated.
+/// Mark every prototype of a speaker as verified, or with `teams_only` only
+/// its Teams prototypes. Returns rows updated.
 #[tauri::command]
 pub async fn verify_speaker(
     speaker_id: String,
+    teams_only: Option<bool>,
     state: tauri::State<'_, AppState>,
 ) -> Result<u64, String> {
     let pool = state.db_manager.pool();
-    SpeakerRepository::verify_speaker(pool, &speaker_id)
+    SpeakerRepository::verify_speaker(pool, &speaker_id, teams_only.unwrap_or(false))
         .await
         .map_err(|e| format!("Failed to verify speaker voiceprints: {}", e))
 }

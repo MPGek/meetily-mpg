@@ -197,6 +197,8 @@ export interface VoiceprintRow {
   has_audio: boolean;
   /** 0 = unverified, 1 = user-confirmed. */
   is_verified: number;
+  /** 1 = enrolled from Teams activity. */
+  from_teams: number;
   created_at: string;
   suspect: boolean;
   own_similarity: number | null;
@@ -208,6 +210,7 @@ export interface SpeakerVoiceprints {
   is_me: boolean;
   prototype_count: number;
   unverified_count: number;
+  teams_unverified_count: number;
   suspect_count: number;
   prototypes: VoiceprintRow[];
 }
@@ -284,6 +287,8 @@ export async function verifyVoiceprint(args: VerifyVoiceprintArgs): Promise<bool
 
 export interface VerifySpeakerArgs {
   speakerId: string;
+  /** Verify only the speaker's Teams voiceprints. */
+  teamsOnly?: boolean | null;
 }
 
 /** Resolves to the number of prototypes marked verified. */

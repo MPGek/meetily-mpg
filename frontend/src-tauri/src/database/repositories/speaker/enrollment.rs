@@ -44,8 +44,9 @@ pub struct Exemplar {
 }
 
 impl SpeakerRepository {
-    /// Enforce the per-person prototype cap by pruning the lowest-duration
-    /// rows above the cap. Returns the speaker's prototype count after
+    /// Enforce the per-person prototype cap by pruning rows above the cap:
+    /// unverified Teams rows first, then other unverified rows, then verified
+    /// ones, each group shortest first. Returns the speaker's prototype count after
     /// pruning (capped). Shared by cluster-cache enrollment and
     /// ground-truth buffer enrollment.
     pub(super) async fn enforce_prototype_cap(
@@ -66,7 +67,7 @@ impl SpeakerRepository {
                 "DELETE FROM speaker_embeddings WHERE id IN (
                      SELECT id FROM speaker_embeddings
                      WHERE speaker_id = ?
-                     ORDER BY duration_secs ASC LIMIT ?
+                     ORDER BY is_verified ASC, from_teams DESC, duration_secs ASC LIMIT ?
                  )",
             )
             .bind(speaker_id)
@@ -80,7 +81,8 @@ impl SpeakerRepository {
     /// Keep one row per identical voiceprint of a speaker: same meeting,
     /// channel, audio window and embedding. The row kept is the verified one
     /// if any, then one with a clip, then the oldest; it inherits a clip from
-    /// a removed copy when it has none. The migration
+    /// a removed copy when it has none, and loses the Teams mark when a removed
+    /// copy came from the user. The migration
     /// `20260930000000_dedupe_speaker_voiceprints.sql` runs the same rule over
     /// every speaker once.
     async fn collapse_duplicate_prototypes(
@@ -88,7 +90,7 @@ impl SpeakerRepository {
         speaker_id: &str,
     ) -> Result<usize, SqlxError> {
         const RANKED: &str = "ranked AS (
-                 SELECT id, audio_blob, audio_codec, audio_sample_rate,
+                 SELECT id, audio_blob, audio_codec, audio_sample_rate, from_teams,
                         ROW_NUMBER() OVER w AS rn,
                         FIRST_VALUE(id) OVER w AS keep_id
                  FROM speaker_embeddings
@@ -113,6 +115,14 @@ impl SpeakerRepository {
              WHERE speaker_embeddings.id = donor.keep_id
                AND donor.dn = 1
                AND speaker_embeddings.audio_blob IS NULL"
+        ))
+        .bind(speaker_id)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(&format!(
+            "WITH {RANKED}
+             UPDATE speaker_embeddings SET from_teams = 0
+             WHERE id IN (SELECT keep_id FROM ranked WHERE rn > 1 AND from_teams = 0)"
         ))
         .bind(speaker_id)
         .execute(&mut *conn)
@@ -509,13 +519,16 @@ impl SpeakerRepository {
             window,
             meeting_id,
             cluster_label,
+            false,
         )
         .await?
         .enrolled)
     }
 
     /// [`Self::enroll_embeddings_from_buffer`] that also reports how many
-    /// candidates the coherence guard dropped.
+    /// candidates the coherence guard dropped. `from_teams` marks the new
+    /// prototypes as enrolled from Teams activity (teams-solo-voiceprints).
+    #[allow(clippy::too_many_arguments)]
     pub async fn enroll_embeddings_from_buffer_outcome(
         pool: &SqlitePool,
         speaker_id: &str,
@@ -524,6 +537,7 @@ impl SpeakerRepository {
         window: (f32, f32),
         meeting_id: &str,
         cluster_label: &str,
+        from_teams: bool,
     ) -> Result<EnrollOutcome, SqlxError> {
         let (win_start, win_end) = window;
         if win_end <= win_start {
@@ -599,8 +613,8 @@ impl SpeakerRepository {
                 SPEAKER_EMBEDDING_MODEL
             };
             sqlx::query(
-                "INSERT INTO speaker_embeddings (id, embedding, model, channel, duration_secs, speaker_id, meeting_id, cluster_label, audio_start_time, audio_end_time, audio_blob, audio_codec, audio_sample_rate, is_verified, verified_at, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?)",
+                "INSERT INTO speaker_embeddings (id, embedding, model, channel, duration_secs, speaker_id, meeting_id, cluster_label, audio_start_time, audio_end_time, audio_blob, audio_codec, audio_sample_rate, is_verified, verified_at, created_at, from_teams)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)",
             )
             .bind(&id)
             .bind(&emb_bytes)
@@ -616,6 +630,7 @@ impl SpeakerRepository {
             .bind(clip.as_ref().map(|_| crate::audio::voiceprint_clips::VOICEPRINT_CLIP_CODEC))
             .bind(clip.as_ref().map(|_| crate::audio::voiceprint_clips::VOICEPRINT_CLIP_SAMPLE_RATE as i64))
             .bind(now)
+            .bind(from_teams)
             .execute(&mut *tx)
             .await?;
             inserted += 1;
@@ -1945,7 +1960,7 @@ mod tests {
         buffer.push((0.0, 9.0, emb(&[0.0, 0.0, 1.0, 0.0]))); // longest, foreign
 
         let first = SpeakerRepository::enroll_embeddings_from_buffer_outcome(
-            &pool, &alice.id, "mic", &buffer, (0.0, 10.0), "meeting-1", "MIC_SPEAKER_00",
+            &pool, &alice.id, "mic", &buffer, (0.0, 10.0), "meeting-1", "MIC_SPEAKER_00", false,
         )
         .await
         .unwrap();
@@ -1959,10 +1974,112 @@ mod tests {
         assert_eq!(stored.0, 5);
 
         let second = SpeakerRepository::enroll_embeddings_from_buffer_outcome(
-            &pool, &alice.id, "mic", &buffer, (0.0, 10.0), "meeting-1", "MIC_SPEAKER_00",
+            &pool, &alice.id, "mic", &buffer, (0.0, 10.0), "meeting-1", "MIC_SPEAKER_00", false,
         )
         .await
         .unwrap();
         assert_eq!(second.enrolled, 0, "chunks already held are not enrolled twice");
+    }
+
+    /// Teams marks per row: (from_teams, is_verified) of a speaker's prototypes, ordered by start.
+    async fn marks(pool: &SqlitePool, speaker_id: &str) -> Vec<(i64, i64)> {
+        sqlx::query_as("SELECT from_teams, is_verified FROM speaker_embeddings WHERE speaker_id = ? ORDER BY audio_start_time")
+            .bind(speaker_id)
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn buffer_enrollment_marks_teams_rows_and_leaves_user_rows_unmarked() {
+        let pool = setup_pool().await;
+        insert_meeting(&pool, "m1").await;
+        let ivan = SpeakerRepository::find_or_create_by_name(&pool, "Ivan").await.unwrap();
+        let alice = SpeakerRepository::find_or_create_by_name(&pool, "Alice").await.unwrap();
+        let buffer = vec![(0.0f32, 2.0f32, emb(&[1.0, 0.0, 0.0, 0.0]))];
+        SpeakerRepository::enroll_embeddings_from_buffer_outcome(&pool, &ivan.id, "system", &buffer, (0.0, 10.0), "m1", "SPEAKER_00", true)
+            .await
+            .unwrap();
+        SpeakerRepository::enroll_embeddings_from_buffer(&pool, &alice.id, "system", &buffer, (0.0, 10.0), "m1", "SPEAKER_00")
+            .await
+            .unwrap();
+        assert_eq!(marks(&pool, &ivan.id).await, vec![(1, 0)]);
+        assert_eq!(marks(&pool, &alice.id).await, vec![(0, 0)]);
+    }
+
+    /// A prototype of `speaker_id` at window `i`, with its own embedding.
+    async fn insert_marked(pool: &SqlitePool, speaker_id: &str, i: usize, duration: f64, verified: i64, teams: i64) {
+        sqlx::query(
+            "INSERT INTO speaker_embeddings (id, embedding, model, channel, duration_secs, speaker_id, meeting_id, cluster_label, audio_start_time, audio_end_time, is_verified, from_teams, created_at)
+             VALUES (?, ?, 'titanet_large', 'system', ?, ?, 'm1', 'SPEAKER_00', ?, ?, ?, ?, '2026-01-01T00:00:00Z')",
+        )
+        .bind(format!("emb-{speaker_id}-{i}"))
+        .bind(embedding_to_bytes(&emb(&[i as f32, 1.0, 0.0, 0.0])))
+        .bind(duration)
+        .bind(speaker_id)
+        .bind(i as f64 * 10.0)
+        .bind(i as f64 * 10.0 + duration)
+        .bind(verified)
+        .bind(teams)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn enforce_cap(pool: &SqlitePool, speaker_id: &str) {
+        let mut conn = pool.acquire().await.unwrap();
+        SpeakerRepository::enforce_prototype_cap(&mut conn, speaker_id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cap_prunes_unverified_teams_rows_before_user_rows() {
+        let pool = setup_pool().await;
+        insert_meeting(&pool, "m1").await;
+        let ivan = SpeakerRepository::find_or_create_by_name(&pool, "Ivan").await.unwrap();
+        // 10 verified user, 20 unverified user (all short), 42 unverified Teams (long).
+        for i in 0..72 {
+            let (duration, verified, teams) = match i {
+                0..=9 => (1.0, 1, 0),
+                10..=29 => (1.0, 0, 0),
+                _ => (5.0, 0, 1),
+            };
+            insert_marked(&pool, &ivan.id, i, duration, verified, teams).await;
+        }
+        enforce_cap(&pool, &ivan.id).await;
+        let kept = marks(&pool, &ivan.id).await;
+        assert_eq!(kept.len(), PER_PERSON_PROTOTYPE_CAP);
+        assert_eq!(kept.iter().filter(|(teams, _)| *teams == 0).count(), 30, "every user voiceprint stays");
+    }
+
+    #[tokio::test]
+    async fn cap_prunes_unverified_user_rows_before_verified_teams_rows() {
+        let pool = setup_pool().await;
+        insert_meeting(&pool, "m1").await;
+        let ivan = SpeakerRepository::find_or_create_by_name(&pool, "Ivan").await.unwrap();
+        for i in 0..PER_PERSON_PROTOTYPE_CAP + 2 {
+            let (duration, verified, teams) = if i < 2 { (9.0, 0, 0) } else { (1.0, 1, 1) };
+            insert_marked(&pool, &ivan.id, i, duration, verified, teams).await;
+        }
+        enforce_cap(&pool, &ivan.id).await;
+        let kept = marks(&pool, &ivan.id).await;
+        assert_eq!(kept.len(), PER_PERSON_PROTOTYPE_CAP);
+        assert!(kept.iter().all(|m| *m == (1, 1)), "the unverified user rows go first");
+    }
+
+    /// Two copies of one voiceprint (same window and embedding): the kept
+    /// copy is the verified one, and it loses the Teams mark when the user's
+    /// copy had none.
+    #[tokio::test]
+    async fn duplicate_of_a_user_voiceprint_keeps_the_users_mark() {
+        for (teams_verified, user_verified, kept) in [(0, 0, (0, 0)), (1, 0, (0, 1)), (0, 1, (0, 1))] {
+            let pool = setup_pool().await;
+            insert_meeting(&pool, "m1").await;
+            let ivan = SpeakerRepository::find_or_create_by_name(&pool, "Ivan").await.unwrap();
+            insert_marked(&pool, &ivan.id, 0, 2.0, teams_verified, 1).await;
+            sqlx::query("UPDATE speaker_embeddings SET id = 'teams-copy'").execute(&pool).await.unwrap();
+            insert_marked(&pool, &ivan.id, 0, 2.0, user_verified, 0).await;
+            enforce_cap(&pool, &ivan.id).await;
+            assert_eq!(marks(&pool, &ivan.id).await, vec![kept], "teams verified {teams_verified}, user verified {user_verified}");
+        }
     }
 }
