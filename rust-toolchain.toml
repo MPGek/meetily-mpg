@@ -1,0 +1,7 @@
+# Pinned: Rust 1.100 moved build-script OUT_DIR one level deeper, which breaks
+# tauri-build 2.6.1 and ort-sys 2.0.0-rc.12 (upstream v0.5.0, 21de5b5).
+# Unpin after upgrading to tauri-build >= 2.7 and ort >= 2.0.0-rc.14.
+[toolchain]
+channel = "1.97.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
