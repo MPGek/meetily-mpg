@@ -520,6 +520,25 @@ impl SpeakerRepository {
             deleted_clip_bytes,
         })
     }
+
+    /// Drop the voice clips (not the embeddings) of unassigned cache rows
+    /// written before `cutoff`. Clips are ~95% of the cache's size; the
+    /// embeddings stay, so naming a speaker in an old meeting still enrolls
+    /// prototypes, just clip-less ones. Returns the number of rows stripped.
+    pub async fn strip_cache_clips_before(
+        pool: &SqlitePool,
+        cutoff: chrono::DateTime<Utc>,
+    ) -> Result<u64, SqlxError> {
+        let res = sqlx::query(
+            "UPDATE speaker_embeddings
+             SET audio_blob = NULL, audio_codec = NULL, audio_sample_rate = NULL
+             WHERE speaker_id IS NULL AND audio_blob IS NOT NULL AND created_at < ?",
+        )
+        .bind(cutoff)
+        .execute(pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
 }
 
 #[cfg(test)]
@@ -1060,6 +1079,48 @@ mod tests {
             .unwrap()
             .expect("prototype clip survives");
         assert_eq!(loaded.0, proto_clip);
+    }
+
+    #[tokio::test]
+    async fn strip_cache_clips_before_keeps_recent_caches_and_prototypes() {
+        let pool = setup_pool().await;
+        insert_meeting(&pool, "m1").await;
+        let alice = SpeakerRepository::find_or_create_by_name(&pool, "Alice")
+            .await
+            .unwrap();
+        let clip = vec![1u8; 10];
+        insert_prototype_with_clip(&pool, "proto-1", &alice.id, "m1", Some(&clip)).await;
+        // Fixture rows are dated 2026-01-01; "cache-new" is moved past the cutoff.
+        insert_cache_row(&pool, "cache-old", "m1", "SPEAKER_00", &[1.0; 192], Some(&clip)).await;
+        insert_cache_row(&pool, "cache-new", "m1", "SPEAKER_01", &[2.0; 192], Some(&clip)).await;
+        sqlx::query("UPDATE speaker_embeddings SET created_at = '2026-03-01T00:00:00+00:00' WHERE id = 'cache-new'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let cutoff = "2026-02-01T00:00:00Z".parse().unwrap();
+        let n = SpeakerRepository::strip_cache_clips_before(&pool, cutoff)
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+
+        let has_clip = |id: &'static str| {
+            let pool = pool.clone();
+            async move {
+                SpeakerRepository::get_voiceprint_audio(&pool, id)
+                    .await
+                    .unwrap()
+                    .is_some()
+            }
+        };
+        assert!(!has_clip("cache-old").await, "old cache clip stripped");
+        assert!(has_clip("cache-new").await, "recent cache clip kept");
+        assert!(has_clip("proto-1").await, "prototype clip kept");
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM speaker_embeddings")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 3, "embeddings are never deleted");
     }
 
     #[tokio::test]
