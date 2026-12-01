@@ -22,7 +22,7 @@ The system SHALL display exactly two channel status lines while a recording is i
 - **THEN** no channel lines and no model-indicator row are displayed
 
 ### Requirement: Channel status content
-Each status line SHALL report only its own channel's state: the channel's audio level, the channel's speech-recognition buffer indicator, and, when the channel has blocks in flight, the count of blocks in queue. The line SHALL NOT report speech-chunk counts, embedding success/failure counts, buffered embedding counts, stable turn counts, or last-turn details.
+Each status line SHALL report only its own channel's state: the channel's audio level, the channel's speech-recognition buffer indicator, and, when the channel has blocks in flight, the count of blocks in queue. The microphone line SHALL also show a MUTED badge, naming the calling app, while the call mute state is muted. The line SHALL NOT report speech-chunk counts, embedding success/failure counts, buffered embedding counts, stable turn counts, or last-turn details.
 
 #### Scenario: Queue depth for the recognition model
 - **WHEN** a channel has accumulated merged blocks awaiting speech recognition
@@ -47,6 +47,14 @@ Each status line SHALL report only its own channel's state: the channel's audio 
 #### Scenario: Latest turn with confidence
 - **WHEN** a stable turn is published with a match score
 - **THEN** no turn detail, attribution source, or score is rendered in the status block; only the diarization model's blink state and pending-block count update
+
+#### Scenario: Muted in the call
+- **WHEN** the call mute state is muted during a recording
+- **THEN** the microphone line shows a MUTED badge whose tooltip names the calling app and the Win+Alt+K shortcut, and the system line shows no badge
+
+#### Scenario: Unmuted or unknown
+- **WHEN** the call mute state is unmuted or unknown
+- **THEN** the microphone line shows no MUTED badge
 
 ### Requirement: Speech-recognition buffer indicator
 Each channel line SHALL show the speech waiting to be sent for recognition as a tank against the 25 s accumulation cap, counting both speech already merged and speech still being collected, and SHALL show the silence after the pending speech as a countdown to the 500 ms dispatch trigger.
@@ -128,7 +136,7 @@ The status SHALL reflect only the current recording session: it SHALL be reset w
 - **THEN** counters from the stopped session are not presented as live values
 
 ### Requirement: Per-channel input level indicator
-Each channel's line SHALL show a level bar for the audio actually being processed on that channel, so a silent or dead channel is distinguishable from a busy one at a glance. The bar SHALL reflect loudness on a decibel scale with a floor for practical silence, not a raw linear amplitude, and SHALL fall to empty within half a second when no audio arrives for that channel.
+Each channel's line SHALL show a level bar for the audio captured on that channel, so a silent or dead channel is distinguishable from a busy one at a glance. On the microphone line the level SHALL be measured before the call mute gate, and the bar SHALL be drawn greyed while the call mute state is muted. The bar SHALL reflect loudness on a decibel scale with a floor for practical silence, not a raw linear amplitude, and SHALL fall to empty within half a second when no audio arrives for that channel.
 
 #### Scenario: Speech on a channel
 - **WHEN** a channel is receiving speech at a normal level
@@ -145,6 +153,10 @@ Each channel's line SHALL show a level bar for the audio actually being processe
 #### Scenario: Channels are independent
 - **WHEN** one channel is loud while the other is silent
 - **THEN** only the loud channel's level bar is filled
+
+#### Scenario: Talking while muted
+- **WHEN** the user speaks while the call mute state is muted
+- **THEN** the microphone level bar shows the speech level in the greyed treatment, although the recorded microphone audio is silent
 
 ### Requirement: Visual model state indicators
 The model-indicator row SHALL show one indicator per behavioral model in use (voice activity, speech recognition, word alignment, and speaker diarization), each carrying the model's name so the row is readable without interaction. While that model has work in flight, its indicator SHALL blink: green when the model is currently processing a request, red when a request has been sent to the model but it is not yet processing. When loaded but with no work in flight, an indicator SHALL be a steady (non-blinking) healthy color; a model disabled by settings or not yet downloaded SHALL use the idle treatment, never the error treatment, and an indicator SHALL NOT be shown as healthy when the underlying model is not loaded. A model whose queue has dropped work SHALL use the warning treatment, and a model that has failed such that it can no longer process work SHALL use the error treatment.

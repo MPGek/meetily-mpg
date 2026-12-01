@@ -14,6 +14,7 @@ import {
 import type {
   ChannelPipelineFill,
   DiarChannelStatus,
+  MicMute,
   RecordingTelemetry,
 } from '@/services/diarizationStatusService';
 
@@ -57,18 +58,32 @@ const ChannelRow: React.FC<{
   fill: ChannelPipelineFill;
   /** With diarization off the line carries no diarization state text. */
   diarizationOff: boolean;
-}> = ({ prefix, line, fill, diarizationOff }) => {
+  /** MIC only: the call mute state (mic-mute-gate). */
+  mute?: MicMute;
+}> = ({ prefix, line, fill, diarizationOff, mute }) => {
   const level = buildLevelBar(fill.level);
   const tank = buildBufferTank(fill.pending);
+  const muted = mute?.state === 'muted';
+  // While muted the bar still shows the captured level, greyed: it is not recorded.
+  const levelFill = muted ? 'bg-gray-300' : level.firing ? 'bg-red-500' : 'bg-gray-500';
   return (
     <div className={`flex items-center gap-1 ${DIAR_STATE_CLASS[line.state]}`}>
       <span className="font-semibold">{prefix}</span>
+      {muted && (
+        <span
+          data-testid="mic-muted-badge"
+          className="px-0.5 rounded-sm bg-red-500 text-white font-semibold"
+          title={`Muted in ${mute?.app ?? 'the call'} - Win+Alt+K. The microphone is not recorded.`}
+        >
+          MUTED
+        </span>
+      )}
       <span
         className="inline-block w-12 h-1.5 rounded-sm bg-gray-200 overflow-hidden"
         title={level.detail}
       >
         <span
-          className={`block h-full ${level.firing ? 'bg-red-500' : 'bg-gray-500'}`}
+          className={`block h-full ${levelFill}`}
           style={{ width: `${level.percent}%` }}
         />
       </span>
@@ -144,6 +159,7 @@ export const DiarizationStatusLines: React.FC<DiarizationStatusLinesProps> = ({
         line={diarization.mic}
         fill={pipeline.mic}
         diarizationOff={diarization.mode === 'off'}
+        mute={pipeline.mic_mute}
       />
       <ChannelRow
         prefix="SYS"

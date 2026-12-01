@@ -64,25 +64,77 @@ pub fn start_transcription_task<R: Runtime>(
     tokio::spawn(async move {
         info!("🚀 Starting optimized parallel transcription task - guaranteeing zero chunk loss");
 
-        // Initialize transcription engine (Whisper or Parakeet based on config)
-        let transcription_engine = match super::engine::get_or_init_transcription_engine(&app).await
-        {
+        // Create parallel workers for faster processing while preserving ALL chunks
+        const NUM_WORKERS: usize = 1; // Serial processing ensures transcripts emit in chronological order
+        let (work_sender, work_receiver) = tokio::sync::mpsc::unbounded_channel::<AudioChunk>();
+        let work_receiver = Arc::new(tokio::sync::Mutex::new(work_receiver));
+
+        // Track completion: AtomicU64 for chunks queued, AtomicU64 for chunks completed
+        let chunks_queued = Arc::new(AtomicU64::new(0));
+        let chunks_completed = Arc::new(AtomicU64::new(0));
+        // Live status: whether the recogniser is currently consuming a chunk
+        // (online-diarization-telemetry, indicator blink state).
+        let asr_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let input_finished = Arc::new(AtomicBool::new(false));
+
+        // Dispatcher: drain the bounded pipeline channel from recording time 0,
+        // so segments spoken while the model loads wait in the work queue
+        // instead of being dropped when the bounded channel fills
+        // (responsive-recording-start D4).
+        let dispatcher = {
+            let chunks_queued = chunks_queued.clone();
+            let input_finished = input_finished.clone();
+            tokio::spawn(async move {
+                let mut receiver = transcription_receiver;
+                while let Some(chunk) = receiver.recv().await {
+                    let queued = chunks_queued.fetch_add(1, Ordering::SeqCst) + 1;
+                    info!(
+                        "📥 Dispatching chunk {} to workers (total queued: {})",
+                        chunk.chunk_id, queued
+                    );
+
+                    if work_sender.send(chunk).is_err() {
+                        error!("❌ Failed to send chunk to workers - this should not happen!");
+                        break;
+                    }
+                }
+                // Signal that input is finished; dropping work_sender closes the workers' queue.
+                input_finished.store(true, Ordering::SeqCst);
+            })
+        };
+
+        // Queue depth is visible during the load; the model shows as not
+        // loaded until the worker republishes it.
+        crate::audio::telemetry::install_asr(
+            chunks_queued.clone(),
+            chunks_completed.clone(),
+            asr_in_flight.clone(),
+            None,
+            None,
+        );
+
+        // Load the model now, after capture has started (recording-start spec).
+        // validate_* loads the configured model; get_or_init_* then hands it out.
+        let engine_result = match super::engine::validate_transcription_model_ready(&app).await {
+            Ok(()) => super::engine::get_or_init_transcription_engine(&app).await,
+            Err(e) => Err(e),
+        };
+        let transcription_engine = match engine_result {
             Ok(engine) => engine,
             Err(e) => {
                 error!("Failed to initialize transcription engine: {}", e);
                 let _ = app.emit("transcription-error", serde_json::json!({
                     "error": e,
-                    "userMessage": "Recording failed: Unable to initialize speech recognition. Please check your model settings.",
+                    "userMessage": "Speech recognition could not start; the recording continues without a live transcript. Please check your model settings.",
                     "actionable": true
                 }));
+                // Closing the receiver stops transcription input; the recording
+                // saver has its own channel, so audio keeps being saved.
+                dispatcher.abort();
+                crate::audio::telemetry::clear_asr();
                 return;
             }
         };
-
-        // Create parallel workers for faster processing while preserving ALL chunks
-        const NUM_WORKERS: usize = 1; // Serial processing ensures transcripts emit in chronological order
-        let (work_sender, work_receiver) = tokio::sync::mpsc::unbounded_channel::<AudioChunk>();
-        let work_receiver = Arc::new(tokio::sync::Mutex::new(work_receiver));
 
         // Post-finalize block pipeline (word-level-diarization-alignment D4 +
         // live-word-level-diarization D2): final blocks with tokens are handed
@@ -108,14 +160,6 @@ pub fn start_transcription_task<R: Runtime>(
         // Consumer that re-evaluates held blocks whenever new live turns arrive.
         let diarization_cascade =
             crate::audio::live_diarization_reconcile::spawn_cascade(app.clone());
-
-        // Track completion: AtomicU64 for chunks queued, AtomicU64 for chunks completed
-        let chunks_queued = Arc::new(AtomicU64::new(0));
-        let chunks_completed = Arc::new(AtomicU64::new(0));
-        // Live status: whether the recogniser is currently consuming a chunk
-        // (online-diarization-telemetry, indicator blink state).
-        let asr_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let input_finished = Arc::new(AtomicBool::new(false));
 
         info!(
             "📊 Starting {} transcription worker{} (serial mode for ordered emission)",
@@ -490,24 +534,11 @@ pub fn start_transcription_task<R: Runtime>(
             worker_handles.push(worker_handle);
         }
 
-        // Main dispatcher: receive chunks and distribute to workers
-        let mut receiver = transcription_receiver;
-        while let Some(chunk) = receiver.recv().await {
-            let queued = chunks_queued.fetch_add(1, Ordering::SeqCst) + 1;
-            info!(
-                "📥 Dispatching chunk {} to workers (total queued: {})",
-                chunk.chunk_id, queued
-            );
-
-            if work_sender.send(chunk).is_err() {
-                error!("❌ Failed to send chunk to workers - this should not happen!");
-                break;
-            }
+        // Wait for the dispatcher: it ends when recording input closes (stop).
+        if let Err(e) = dispatcher.await {
+            error!("❌ Transcription dispatcher ended abnormally: {:?}", e);
+            input_finished.store(true, Ordering::SeqCst);
         }
-
-        // Signal that input is finished
-        input_finished.store(true, Ordering::SeqCst);
-        drop(work_sender); // Close the channel to signal workers
 
         let total_chunks_queued = chunks_queued.load(Ordering::SeqCst);
         info!("📭 Input finished with {} total chunks queued. Waiting for all {} workers to complete...",

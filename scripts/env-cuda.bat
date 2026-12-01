@@ -14,6 +14,11 @@ set "CUDA_PATH=%CUDA_ROOT%"
 set "CUDA_PATH_V13_3=%CUDA_ROOT%"
 set "CUDA_MODULE_LOADING=LAZY"
 
+REM whisper-rs-sys forwards GGML_* to CMake. With GGML_NATIVE=ON whisper.cpp builds CUDA
+REM kernels only for this machine's GPU (sm_89) and the CPU code for this CPU, so the exe
+REM aborts on other GPUs (RTX 50xx = sm_120). OFF = ggml's portable arch list incl. 120a.
+set "GGML_NATIVE=OFF"
+
 REM Prepend CUDA bin directories to PATH only if not already present.
 REM Order matters: add \bin before \bin\x64 so the substring check stays correct.
 echo "%PATH%" | findstr /i /c:"%CUDA_ROOT%\bin;" >nul 2>&1

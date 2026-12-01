@@ -24,6 +24,9 @@ pub struct VoiceprintRow {
     /// 0 = unverified, 1 = user-confirmed the voice is correct.
     #[sqlx(default)]
     pub is_verified: i64,
+    /// 1 = enrolled from Teams activity (teams-solo-voiceprints).
+    #[sqlx(default)]
+    pub from_teams: i64,
     pub created_at: crate::database::models::DateTimeUtc,
     /// Computed on read for enrolled prototypes (never stored): the
     /// prototype looks foreign to its owner (guard-prototype-enrollment).
@@ -41,6 +44,8 @@ pub struct SpeakerVoiceprints {
     pub is_me: bool,
     pub prototype_count: usize,
     pub unverified_count: usize,
+    /// Unverified prototypes enrolled from Teams, verified on their own.
+    pub teams_unverified_count: usize,
     pub suspect_count: usize,
     pub prototypes: Vec<VoiceprintRow>,
 }
@@ -108,14 +113,14 @@ impl SpeakerRepository {
                 speaker_id_filter
             {
                 sqlx::query_as::<_, crate::database::models::Speaker>(
-                    "SELECT id, name, is_me, created_at, updated_at FROM speakers WHERE id = ?",
+                    "SELECT id, name, is_me, created_at, updated_at, is_room FROM speakers WHERE id = ?",
                 )
                 .bind(sid)
                 .fetch_all(pool)
                 .await?
             } else if let (Some(lim), Some(off)) = (limit, offset) {
                 sqlx::query_as::<_, crate::database::models::Speaker>(
-                    "SELECT id, name, is_me, created_at, updated_at FROM speakers ORDER BY name COLLATE NOCASE ASC LIMIT ? OFFSET ?",
+                    "SELECT id, name, is_me, created_at, updated_at, is_room FROM speakers ORDER BY name COLLATE NOCASE ASC LIMIT ? OFFSET ?",
                 )
                 .bind(lim)
                 .bind(off)
@@ -123,14 +128,14 @@ impl SpeakerRepository {
                 .await?
             } else if let Some(lim) = limit {
                 sqlx::query_as::<_, crate::database::models::Speaker>(
-                    "SELECT id, name, is_me, created_at, updated_at FROM speakers ORDER BY name COLLATE NOCASE ASC LIMIT ?",
+                    "SELECT id, name, is_me, created_at, updated_at, is_room FROM speakers ORDER BY name COLLATE NOCASE ASC LIMIT ?",
                 )
                 .bind(lim)
                 .fetch_all(pool)
                 .await?
             } else {
                 sqlx::query_as::<_, crate::database::models::Speaker>(
-                    "SELECT id, name, is_me, created_at, updated_at FROM speakers ORDER BY name COLLATE NOCASE ASC",
+                    "SELECT id, name, is_me, created_at, updated_at, is_room FROM speakers ORDER BY name COLLATE NOCASE ASC",
                 )
                 .fetch_all(pool)
                 .await?
@@ -157,7 +162,7 @@ impl SpeakerRepository {
 
             for sp in speakers {
                 let mut rows: Vec<VoiceprintRow> = sqlx::query_as::<_, VoiceprintRow>(
-                    "SELECT se.id, se.model, se.channel, se.duration_secs, se.speaker_id, se.meeting_id, se.cluster_label, se.audio_start_time, se.audio_end_time, COALESCE(m.title, CASE WHEN se.meeting_id IS NOT NULL THEN 'deleted meeting' ELSE NULL END) as meeting_title, (se.audio_blob IS NOT NULL) as has_audio, se.is_verified, se.created_at
+                    "SELECT se.id, se.model, se.channel, se.duration_secs, se.speaker_id, se.meeting_id, se.cluster_label, se.audio_start_time, se.audio_end_time, COALESCE(m.title, CASE WHEN se.meeting_id IS NOT NULL THEN 'deleted meeting' ELSE NULL END) as meeting_title, (se.audio_blob IS NOT NULL) as has_audio, se.is_verified, se.from_teams, se.created_at
                      FROM speaker_embeddings se LEFT JOIN meetings m ON m.id = se.meeting_id
                      WHERE se.speaker_id = ?
                      ORDER BY se.created_at DESC",
@@ -173,6 +178,7 @@ impl SpeakerRepository {
                 }
                 let count = rows.len();
                 let unverified = rows.iter().filter(|r| r.is_verified == 0).count();
+                let teams_unverified = rows.iter().filter(|r| r.is_verified == 0 && r.from_teams == 1).count();
                 let suspect = rows.iter().filter(|r| r.suspect).count();
                 speakers_out.push(SpeakerVoiceprints {
                     speaker_id: sp.id,
@@ -180,6 +186,7 @@ impl SpeakerRepository {
                     is_me: sp.is_me,
                     prototype_count: count,
                     unverified_count: unverified,
+                    teams_unverified_count: teams_unverified,
                     suspect_count: suspect,
                     prototypes: rows,
                 });
@@ -189,7 +196,7 @@ impl SpeakerRepository {
         // Unconfirmed caches grouped by meeting, unless filtered to a single speaker
         if speaker_id_filter.is_none() {
             let cache_rows: Vec<VoiceprintRow> = sqlx::query_as::<_, VoiceprintRow>(
-                "SELECT se.id, se.model, se.channel, se.duration_secs, se.speaker_id, se.meeting_id, se.cluster_label, se.audio_start_time, se.audio_end_time, COALESCE(m.title, 'deleted meeting') as meeting_title, (se.audio_blob IS NOT NULL) as has_audio, se.is_verified, se.created_at
+                "SELECT se.id, se.model, se.channel, se.duration_secs, se.speaker_id, se.meeting_id, se.cluster_label, se.audio_start_time, se.audio_end_time, COALESCE(m.title, 'deleted meeting') as meeting_title, (se.audio_blob IS NOT NULL) as has_audio, se.is_verified, se.from_teams, se.created_at
                  FROM speaker_embeddings se LEFT JOIN meetings m ON m.id = se.meeting_id
                  WHERE se.speaker_id IS NULL AND se.meeting_id IS NOT NULL
                  ORDER BY se.meeting_id ASC, se.created_at DESC",
@@ -358,8 +365,9 @@ impl SpeakerRepository {
             }
             Some(crate::audio::diarization::identity::matching::cosine_similarity(&row, &mean))
         });
+        // The user's pick replaces whatever Teams said about the row.
         let rows =
-            sqlx::query("UPDATE speaker_embeddings SET speaker_id = ?, is_verified = 0, verified_at = NULL WHERE id = ?")
+            sqlx::query("UPDATE speaker_embeddings SET speaker_id = ?, is_verified = 0, verified_at = NULL, from_teams = 0 WHERE id = ?")
                 .bind(speaker_id)
                 .bind(id)
                 .execute(&mut *tx)
@@ -388,19 +396,21 @@ impl SpeakerRepository {
         Ok(rows.rows_affected() > 0)
     }
 
-    /// Mark every voiceprint of a speaker (or every cache of a meeting when
-    /// `speaker_id` is None and `meeting_id` is Some) as verified.
-    /// Returns the number of rows updated.
+    /// Mark every voiceprint of a speaker as verified, or with `teams_only`
+    /// only those enrolled from Teams. Returns the number of rows updated.
     pub async fn verify_speaker(
         pool: &SqlitePool,
         speaker_id: &str,
+        teams_only: bool,
     ) -> Result<u64, SqlxError> {
         let now = Utc::now();
         let rows = sqlx::query(
-            "UPDATE speaker_embeddings SET is_verified = 1, verified_at = ? WHERE speaker_id = ? AND is_verified = 0",
+            "UPDATE speaker_embeddings SET is_verified = 1, verified_at = ?
+             WHERE speaker_id = ? AND is_verified = 0 AND (? = 0 OR from_teams = 1)",
         )
         .bind(now)
         .bind(speaker_id)
+        .bind(teams_only)
         .execute(pool)
         .await?;
         Ok(rows.rows_affected())
@@ -509,6 +519,25 @@ impl SpeakerRepository {
             deleted_clip_count,
             deleted_clip_bytes,
         })
+    }
+
+    /// Drop the voice clips (not the embeddings) of unassigned cache rows
+    /// written before `cutoff`. Clips are ~95% of the cache's size; the
+    /// embeddings stay, so naming a speaker in an old meeting still enrolls
+    /// prototypes, just clip-less ones. Returns the number of rows stripped.
+    pub async fn strip_cache_clips_before(
+        pool: &SqlitePool,
+        cutoff: chrono::DateTime<Utc>,
+    ) -> Result<u64, SqlxError> {
+        let res = sqlx::query(
+            "UPDATE speaker_embeddings
+             SET audio_blob = NULL, audio_codec = NULL, audio_sample_rate = NULL
+             WHERE speaker_id IS NULL AND audio_blob IS NOT NULL AND created_at < ?",
+        )
+        .bind(cutoff)
+        .execute(pool)
+        .await?;
+        Ok(res.rows_affected())
     }
 }
 
@@ -808,8 +837,8 @@ mod tests {
         assert_eq!(row.speaker_id.as_deref(), Some(alice.id.as_str()));
 
         // Bulk verify covers the rest; already-verified rows are skipped.
-        assert_eq!(SpeakerRepository::verify_speaker(&pool, &alice.id).await.unwrap(), 1);
-        assert_eq!(SpeakerRepository::verify_speaker(&pool, &alice.id).await.unwrap(), 0);
+        assert_eq!(SpeakerRepository::verify_speaker(&pool, &alice.id, false).await.unwrap(), 1);
+        assert_eq!(SpeakerRepository::verify_speaker(&pool, &alice.id, false).await.unwrap(), 0);
 
         // Reconfirm resets verification for the new owner.
         let bob = SpeakerRepository::find_or_create_by_name(&pool, "Bob")
@@ -832,6 +861,50 @@ mod tests {
             .unwrap();
         let bob_group = browser.speakers.iter().find(|s| s.speaker_id == bob.id).unwrap();
         assert_eq!(bob_group.unverified_count, 1);
+    }
+
+    /// (from_teams, is_verified) of one row.
+    async fn teams_mark(pool: &SqlitePool, id: &str) -> (i64, i64) {
+        sqlx::query_as("SELECT from_teams, is_verified FROM speaker_embeddings WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn teams_voiceprints_verify_separately_and_lose_the_mark_on_reconfirm() {
+        let pool = setup_pool().await;
+        insert_meeting(&pool, "m1").await;
+        let ivan = SpeakerRepository::find_or_create_by_name(&pool, "Ivan").await.unwrap();
+        let marina = SpeakerRepository::find_or_create_by_name(&pool, "Marina").await.unwrap();
+        for id in ["user-1", "teams-1", "teams-2"] {
+            insert_prototype_with_clip(&pool, id, &ivan.id, "m1", None).await;
+        }
+        sqlx::query("UPDATE speaker_embeddings SET from_teams = 1 WHERE id LIKE 'teams-%'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // The browser marks the Teams rows and counts the unverified ones;
+        // a speaker without Teams rows shows none.
+        let alice = SpeakerRepository::find_or_create_by_name(&pool, "Alice").await.unwrap();
+        insert_prototype_with_clip(&pool, "alice-1", &alice.id, "m1", None).await;
+        let browser = SpeakerRepository::list_voiceprints(&pool, None, false, None, None).await.unwrap();
+        let group = |id: &str| browser.speakers.iter().find(|s| s.speaker_id == id).unwrap();
+        assert_eq!(group(&ivan.id).teams_unverified_count, 2);
+        assert_eq!(group(&ivan.id).prototypes.iter().filter(|r| r.from_teams == 1).count(), 2);
+        assert_eq!(group(&alice.id).teams_unverified_count, 0);
+        assert!(group(&alice.id).prototypes.iter().all(|r| r.from_teams == 0));
+
+        // Verify all Teams: only the Teams rows, and they keep their mark.
+        assert_eq!(SpeakerRepository::verify_speaker(&pool, &ivan.id, true).await.unwrap(), 2);
+        assert_eq!(teams_mark(&pool, "teams-1").await, (1, 1));
+        assert_eq!(teams_mark(&pool, "user-1").await, (0, 0));
+
+        // Reconfirm to another speaker clears the mark.
+        SpeakerRepository::reconfirm_voiceprint(&pool, "teams-2", &marina.id).await.unwrap();
+        assert_eq!(teams_mark(&pool, "teams-2").await, (0, 0));
     }
 
     #[tokio::test]
@@ -1006,6 +1079,48 @@ mod tests {
             .unwrap()
             .expect("prototype clip survives");
         assert_eq!(loaded.0, proto_clip);
+    }
+
+    #[tokio::test]
+    async fn strip_cache_clips_before_keeps_recent_caches_and_prototypes() {
+        let pool = setup_pool().await;
+        insert_meeting(&pool, "m1").await;
+        let alice = SpeakerRepository::find_or_create_by_name(&pool, "Alice")
+            .await
+            .unwrap();
+        let clip = vec![1u8; 10];
+        insert_prototype_with_clip(&pool, "proto-1", &alice.id, "m1", Some(&clip)).await;
+        // Fixture rows are dated 2026-01-01; "cache-new" is moved past the cutoff.
+        insert_cache_row(&pool, "cache-old", "m1", "SPEAKER_00", &[1.0; 192], Some(&clip)).await;
+        insert_cache_row(&pool, "cache-new", "m1", "SPEAKER_01", &[2.0; 192], Some(&clip)).await;
+        sqlx::query("UPDATE speaker_embeddings SET created_at = '2026-03-01T00:00:00+00:00' WHERE id = 'cache-new'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let cutoff = "2026-02-01T00:00:00Z".parse().unwrap();
+        let n = SpeakerRepository::strip_cache_clips_before(&pool, cutoff)
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+
+        let has_clip = |id: &'static str| {
+            let pool = pool.clone();
+            async move {
+                SpeakerRepository::get_voiceprint_audio(&pool, id)
+                    .await
+                    .unwrap()
+                    .is_some()
+            }
+        };
+        assert!(!has_clip("cache-old").await, "old cache clip stripped");
+        assert!(has_clip("cache-new").await, "recent cache clip kept");
+        assert!(has_clip("proto-1").await, "prototype clip kept");
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM speaker_embeddings")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 3, "embeddings are never deleted");
     }
 
     #[tokio::test]

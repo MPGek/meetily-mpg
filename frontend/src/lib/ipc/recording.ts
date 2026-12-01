@@ -43,9 +43,11 @@ export interface StopRecordingArgs {
   args: { save_path: string };
 }
 
-/** Resolves without error when no recording is active. */
-export async function stopRecording(args: StopRecordingArgs): Promise<void> {
-  return invokeTyped<void>('stop_recording', args);
+/** Only `stopped` ran the shutdown; the other outcomes did nothing. */
+export type StopOutcome = 'stopped' | 'already_stopping' | 'not_active';
+
+export async function stopRecording(args: StopRecordingArgs): Promise<StopOutcome> {
+  return invokeTyped<StopOutcome>('stop_recording', args);
 }
 
 export async function pauseRecording(): Promise<void> {
@@ -139,6 +141,8 @@ export interface RecordingPreferences {
   file_format: string;
   preferred_mic_device: string | null;
   preferred_system_device: string | null;
+  /** Record silence on the mic while muted in a call (Windows; default on). */
+  respect_call_mute: boolean;
   /** Only present on macOS builds. */
   system_audio_backend?: string | null;
 }
@@ -258,10 +262,17 @@ export interface ChannelPipelineFill {
   level: AudioLevel;
 }
 
+/** Call mute state of the microphone (mic-mute-gate). */
+export interface MicMute {
+  state: 'unknown' | 'unmuted' | 'muted';
+  app: string | null;
+}
+
 export interface PipelineStatus {
   sample_rate: number;
   mic: ChannelPipelineFill;
   sys: ChannelPipelineFill;
+  mic_mute: MicMute;
 }
 
 export interface VadActivity {

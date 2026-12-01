@@ -4,7 +4,7 @@
 // drain, live diarization finalize, saving, and cleanup.
 
 use log::{error, info, warn};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 use crate::audio::diarization::engine::DiarizationEngine;
@@ -14,20 +14,56 @@ use crate::audio::recording_commands::{
 };
 use crate::audio::sync_ext::LockRecover;
 
+/// What a stop request did. Only `Stopped` ran the shutdown, so only that
+/// caller may run post-processing (save, navigation, notification).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopOutcome {
+    Stopped,
+    AlreadyStopping,
+    NotActive,
+}
+
+/// True while one `stop_recording` owns the shutdown. `IS_RECORDING` stays
+/// true until the tail ends (the UI polls it), so it cannot gate a second stop.
+static IS_RECORDING_STOPPING: AtomicBool = AtomicBool::new(false);
+
+/// Clears the owner flag on every exit, including errors and task cancellation.
+struct StoppingGuard<'a>(&'a AtomicBool);
+impl Drop for StoppingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn admit_stop<'a>(
+    recording: bool,
+    stopping: &'a AtomicBool,
+) -> Result<StoppingGuard<'a>, StopOutcome> {
+    if !recording {
+        return Err(StopOutcome::NotActive);
+    }
+    stopping
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .map(|_| StoppingGuard(stopping))
+        .map_err(|_| StopOutcome::AlreadyStopping)
+}
+
 /// Stop recording with optimized graceful shutdown ensuring NO transcript chunks are lost
 pub async fn stop_recording<R: Runtime>(
     app: AppHandle<R>,
     _args: RecordingArgs,
-) -> Result<(), String> {
+) -> Result<StopOutcome, String> {
+    let _stopping_guard = match admit_stop(IS_RECORDING.load(Ordering::SeqCst), &IS_RECORDING_STOPPING) {
+        Ok(guard) => guard,
+        Err(outcome) => {
+            info!("Stop request ignored: {:?}", outcome);
+            return Ok(outcome);
+        }
+    };
     info!(
         "🛑 Starting optimized recording shutdown - ensuring ALL transcript chunks are preserved"
     );
-
-    // Check if recording is active
-    if !IS_RECORDING.load(Ordering::SeqCst) {
-        info!("Recording was not active");
-        return Ok(());
-    }
 
     // Emit shutdown progress to frontend
     let _ = app.emit(
@@ -58,6 +94,8 @@ pub async fn stop_recording<R: Runtime>(
     };
 
     let (stop_result, manager_for_cleanup) = stop_result;
+    // No more mic chunks arrive, so the gate state is no longer needed.
+    crate::audio::meeting_ui::call_mute::stop_for_recording();
 
     match stop_result {
         Ok(_) => {
@@ -472,7 +510,7 @@ pub async fn stop_recording<R: Runtime>(
     crate::tray::update_tray_menu(&app);
 
     info!("🎉 Recording stopped successfully with ZERO transcript chunks lost");
-    Ok(())
+    Ok(StopOutcome::Stopped)
 }
 
 /// Bound on saving a stopped recording: the saver's finalize budget plus a
@@ -500,5 +538,27 @@ mod tests {
             save_timeout(Some(ENCODE_TIMEOUT + merge_timeout(60.0))),
             std::time::Duration::from_secs(300)
         );
+    }
+
+    #[test]
+    fn only_one_stop_owns_the_shutdown_until_it_ends() {
+        let stopping = AtomicBool::new(false);
+        let owner = admit_stop(true, &stopping).expect("first stop is admitted");
+        assert!(matches!(admit_stop(true, &stopping), Err(StopOutcome::AlreadyStopping)));
+        drop(owner);
+        assert!(!stopping.load(Ordering::SeqCst));
+        assert!(matches!(admit_stop(false, &stopping), Err(StopOutcome::NotActive)));
+        assert!(!stopping.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn stop_outcomes_match_the_ipc_contract() {
+        for (outcome, wire) in [
+            (StopOutcome::Stopped, "stopped"),
+            (StopOutcome::AlreadyStopping, "already_stopping"),
+            (StopOutcome::NotActive, "not_active"),
+        ] {
+            assert_eq!(serde_json::to_value(outcome).unwrap(), wire);
+        }
     }
 }

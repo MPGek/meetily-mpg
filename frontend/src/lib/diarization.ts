@@ -62,6 +62,7 @@ export const DIARIZATION_CLUSTERING_KEYS = {
   clusterer: "diarizationClusterer",
   finalRecluster: "diarizationFinalReclusterEnabled",
   finalRelabelAll: "diarizationFinalRelabelAll",
+  teamsSpeakerNames: "diarizationTeamsSpeakerNames",
 } as const;
 
 export interface DiarizationClusteringSettings {
@@ -81,6 +82,11 @@ export interface DiarizationClusteringSettings {
    * default (off) in charge.
    */
   finalRelabelAll: boolean | null;
+  /**
+   * Name system-channel speakers from the Microsoft Teams call window while
+   * recording (Windows only, opt-in). `null` means unset, which is off.
+   */
+  teamsSpeakerNames: boolean | null;
 }
 
 function loadNumberOrNull(key: string): number | null {
@@ -112,6 +118,7 @@ export function loadClusteringSettings(): DiarizationClusteringSettings {
     clusterer: loadClustererOrNull(DIARIZATION_CLUSTERING_KEYS.clusterer),
     finalReclusterEnabled: loadBooleanOrNull(DIARIZATION_CLUSTERING_KEYS.finalRecluster),
     finalRelabelAll: loadBooleanOrNull(DIARIZATION_CLUSTERING_KEYS.finalRelabelAll),
+    teamsSpeakerNames: loadBooleanOrNull(DIARIZATION_CLUSTERING_KEYS.teamsSpeakerNames),
   };
 }
 
@@ -119,19 +126,20 @@ export function saveClusteringSettings(
   settings: Partial<
     Omit<
       DiarizationClusteringSettings,
-      "clusterer" | "finalReclusterEnabled" | "finalRelabelAll"
+      "clusterer" | "finalReclusterEnabled" | "finalRelabelAll" | "teamsSpeakerNames"
     >
   > & {
     clusterer?: DiarizationClusterer | null;
     finalReclusterEnabled?: boolean | null;
     finalRelabelAll?: boolean | null;
+    teamsSpeakerNames?: boolean | null;
   }
 ): void {
   if (typeof window === "undefined") return;
   const numericEntries: [
     keyof Omit<
       DiarizationClusteringSettings,
-      "clusterer" | "finalReclusterEnabled" | "finalRelabelAll"
+      "clusterer" | "finalReclusterEnabled" | "finalRelabelAll" | "teamsSpeakerNames"
     >,
     string,
   ][] = [
@@ -169,6 +177,16 @@ export function saveClusteringSettings(
       );
     }
   }
+  if (settings.teamsSpeakerNames !== undefined) {
+    if (settings.teamsSpeakerNames === null) {
+      localStorage.removeItem(DIARIZATION_CLUSTERING_KEYS.teamsSpeakerNames);
+    } else {
+      localStorage.setItem(
+        DIARIZATION_CLUSTERING_KEYS.teamsSpeakerNames,
+        String(settings.teamsSpeakerNames)
+      );
+    }
+  }
 }
 
 /** Push the persisted clustering overrides to the Rust backend (best-effort). */
@@ -183,6 +201,7 @@ export async function syncClusteringSettingsToBackend(
       clusterer: settings.clusterer,
       finalReclusterEnabled: settings.finalReclusterEnabled,
       finalRelabelAll: settings.finalRelabelAll,
+      teamsSpeakerNames: settings.teamsSpeakerNames,
     });
   } catch (err) {
     console.error("[diarization] Failed to sync clustering settings to backend:", err);

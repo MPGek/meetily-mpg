@@ -22,6 +22,7 @@ export type {
   DiarizationMode,
   DiarizationModelActivity,
   DiarLastTurn,
+  MicMute,
   ModelsActivity,
   OnlineDiarizationStatus,
   PendingState,

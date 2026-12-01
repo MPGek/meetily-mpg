@@ -50,6 +50,11 @@ const MAX_CHUNK_ATTEMPTS: usize = 2;
 const ENGLISH_BASE_SUMMARY_INSTRUCTION: &str =
     "**Write the summary/report in English regardless of transcript language; non-English prose is invalid.**";
 
+/// Explains the speaker labels the frontend puts on transcript turns
+/// (speaker-labeled-transcript-text). Uncertainty must come out as prose so the
+/// translation stage keeps it.
+const SPEAKER_LABEL_LEGEND: &str = "Transcript lines look like `[MM:SS] Label: text`. `Me` is the recording owner; refer to them as \"Me\". `[mic]` after a name marks a speaker on the owner's side: the owner or someone in the same room. A label ending in `(?)` is an automatic voice-match guess and may be wrong: when the content contradicts such a label (for example, the speaker is addressed by that same name), trust the content. Attribute statements, decisions and action items from a `(?)` speaker as uncertain in plain words (for example, \"probably Boris\"), or describe the speaker without a name; never copy the `(?)` marker into the output.";
+
 fn resolve_cached_english<'a>(
     cached: Option<&'a str>,
     summary_language: Option<&str>,
@@ -175,13 +180,13 @@ fn translation_system_prompt(target_language: &str) -> String {
 
 fn build_chunk_summary_user_prompt(chunk: &str) -> String {
     format!(
-        "{ENGLISH_BASE_SUMMARY_INSTRUCTION}\n\nProvide a concise but comprehensive summary of the following transcript chunk. Capture all key points, decisions, action items, and mentioned individuals.\n\n<transcript_chunk>\n{chunk}\n</transcript_chunk>"
+        "{ENGLISH_BASE_SUMMARY_INSTRUCTION}\n\n{SPEAKER_LABEL_LEGEND}\n\nProvide a concise but comprehensive summary of the following transcript chunk. Capture all key points, decisions, action items, and mentioned individuals.\n\n<transcript_chunk>\n{chunk}\n</transcript_chunk>"
     )
 }
 
 fn build_combine_summary_user_prompt(combined_text: &str) -> String {
     format!(
-        "{ENGLISH_BASE_SUMMARY_INSTRUCTION}\n\nThe following are consecutive summaries of a meeting. Combine them into a single, coherent, and detailed narrative summary that retains all important details, organized logically.\n\n<summaries>\n{combined_text}\n</summaries>"
+        "{ENGLISH_BASE_SUMMARY_INSTRUCTION}\n\nThe following are consecutive summaries of a meeting. Combine them into a single, coherent, and detailed narrative summary that retains all important details, organized logically. Keep any wording that marks a speaker attribution as uncertain (for example, \"probably Boris\").\n\n<summaries>\n{combined_text}\n</summaries>"
     )
 }
 
@@ -200,6 +205,14 @@ fn build_final_report_system_prompt(
 5. If a section has no relevant info, write "None noted in this section."
 6. Output **only** the completed Markdown report.
 7. If unsure about something, omit it.
+8. {SPEAKER_LABEL_LEGEND}
+9. Work out who is who before writing: use how people address each other, self-references and roles. A `(?)` label can be wrong for a whole block of lines, and two different people can share a first name; keep them apart by surname or role and never merge them.
+10. A decision is only what the group explicitly agreed on or what the person in charge confirmed. Proposals, ideas, hypotheses, opinions and claims someone disputed are NOT decisions: report them as proposals ("X proposed ...; not agreed") in a discussion or open-questions section.
+11. Meetings change course. When a later statement revises or cancels an earlier one, report the final state only (you may add "initially ..., later changed to ...").
+12. The owner of an action item is the person who will do it, not the person who asked for it. Include a task only if someone committed to it or was clearly assigned it; skip ideas that were dropped. Give a due date only if one was stated, otherwise write "Not specified".
+13. The transcript comes from automatic speech recognition and contains garbled words. Never turn an unclear fragment into a name, product, number or date; leave such details out.
+14. Keep the concrete facts that matter (numbers, metrics, estimates, dates, system names) exactly as stated and in their correct context.
+15. A Reference Transcript Segment is a short quote (translated into English) from the line at the given timestamp.
 
 **SECTION-SPECIFIC INSTRUCTIONS:**
 {section_instructions}
@@ -262,13 +275,17 @@ pub fn chunk_text(text: &str, chunk_size_tokens: usize, overlap_tokens: usize) -
         let start_byte: usize = chars[..start_char].iter().map(|c| c.len_utf8()).sum();
         let mut end_byte: usize = chars[..end_char].iter().map(|c| c.len_utf8()).sum();
 
-        // Try to break at sentence or word boundary for cleaner chunks
+        // Try to break at a line (speaker turn), sentence or word boundary for cleaner chunks
         if end_char < total_chars {
             let slice = &text[start_byte..end_byte];
+            let line_boundary = slice.rfind('\n').map(|index| index + 1);
             let sentence_boundary = slice.rfind(". ").map(|index| index + 2);
             let word_boundary = slice.rfind(' ').map(|index| index + 1);
-            let boundary = sentence_boundary
+            let boundary = line_boundary
                 .filter(|end| slice[..*end].chars().count() > overlap_chars)
+                .or_else(|| {
+                    sentence_boundary.filter(|end| slice[..*end].chars().count() > overlap_chars)
+                })
                 .or_else(|| {
                     word_boundary.filter(|end| slice[..*end].chars().count() > overlap_chars)
                 });
@@ -481,6 +498,7 @@ pub async fn generate_meeting_summary(
                         app_data_dir,
                         debug_log_dir.clone(),
                         cancellation_token,
+                        true,
                     )
                     .await
                     .and_then(|raw| clean_stage_output("Summary chunk", &raw));
@@ -553,6 +571,7 @@ pub async fn generate_meeting_summary(
                     app_data_dir,
                     debug_log_dir.clone(),
                     cancellation_token,
+                    true,
                 )
                 .await?;
                 let combined = clean_stage_output("Combined summary", &raw_combined)?;
@@ -607,6 +626,7 @@ pub async fn generate_meeting_summary(
             app_data_dir,
             debug_log_dir.clone(),
             cancellation_token,
+            true,
         )
         .await?;
 
@@ -727,6 +747,7 @@ async fn run_markdown_transform(
         app_data_dir,
         debug_log_dir,
         cancellation_token,
+        false, // mechanical stage: thinking adds time, not quality
     )
     .await
     .map_err(|e| format!("{failure_label} failed: {e}"))?;
@@ -885,6 +906,26 @@ mod tests {
     }
 
     #[test]
+    fn chunk_text_prefers_line_break_over_sentence_boundary() {
+        // 20 tokens = 58 chars: the window holds the first turn's ". " and its "\n".
+        let text = "[00:01] Me: one. two three\n[00:09] Anna: four five six seven eight nine ten eleven twelve";
+
+        let chunks = chunk_text(text, 20, 0);
+
+        assert_eq!(chunks[0], "[00:01] Me: one. two three\n");
+        assert!(chunks[1].starts_with("[00:09] Anna:"), "{chunks:?}");
+    }
+
+    #[test]
+    fn chunk_and_final_report_prompts_explain_speaker_labels() {
+        assert!(SPEAKER_LABEL_LEGEND.contains("`[mic]`"));
+        assert!(build_chunk_summary_user_prompt("[00:01] Me: hi").contains(SPEAKER_LABEL_LEGEND));
+        assert!(build_final_report_system_prompt("Fill the section", "# <Add Title here>")
+            .contains(SPEAKER_LABEL_LEGEND));
+        assert!(build_combine_summary_user_prompt("a").contains("probably Boris"));
+    }
+
+    #[test]
     fn chunk_summary_prompt_forces_english_base_output() {
         let prompt = build_chunk_summary_user_prompt("会議の内容");
 
@@ -906,6 +947,17 @@ mod tests {
 
         assert!(prompt.contains(ENGLISH_BASE_SUMMARY_INSTRUCTION));
         assert!(prompt.contains("SECTION-SPECIFIC INSTRUCTIONS"));
+    }
+
+    #[test]
+    fn final_report_prompt_carries_analysis_rules() {
+        let prompt = build_final_report_system_prompt("Fill the section", "# <Add Title here>");
+
+        assert!(prompt.contains("never merge them"));
+        assert!(prompt.contains("are NOT decisions"));
+        assert!(prompt.contains("report the final state only"));
+        assert!(prompt.contains("not the person who asked for it"));
+        assert!(prompt.contains("Never turn an unclear fragment into a name"));
     }
 
     #[test]
@@ -1130,6 +1182,68 @@ mod tests {
 
     fn count_containing(bodies: &[String], needle: &str) -> usize {
         bodies.iter().filter(|b| b.contains(needle)).count()
+    }
+
+    #[tokio::test]
+    async fn custom_openai_translation_skips_thinking_but_report_does_not() {
+        let server = MockServer::start().await;
+        mount(&server, "<document>", chat_ok("# Заголовок\nТекст"), None).await;
+        mount(
+            &server,
+            "<transcript_chunks>",
+            chat_ok("# Title\nBody"),
+            None,
+        )
+        .await;
+        let endpoint = format!("{}/v1", server.uri());
+        let template = Template {
+            name: "Test".to_string(),
+            description: "Test template".to_string(),
+            sections: vec![crate::summary::templates::TemplateSection {
+                title: "Summary".to_string(),
+                instruction: "Summarize".to_string(),
+                format: "paragraph".to_string(),
+                item_format: None,
+                example_item_format: None,
+            }],
+        };
+
+        let (final_md, english, _) = generate_meeting_summary(
+            crate::llm::shared_client(),
+            &LLMProvider::CustomOpenAI,
+            "m",
+            "",
+            "[00:01] Me: привет",
+            "",
+            "test",
+            &template,
+            600,
+            None,
+            Some(&endpoint),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("ru"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(english, "# Title\nBody");
+        assert!(final_md.contains("Заголовок"), "{final_md}");
+
+        let all = bodies(&server).await;
+        let report: Vec<_> = all
+            .iter()
+            .filter(|b| b.contains("<transcript_chunks>"))
+            .collect();
+        let translation: Vec<_> = all.iter().filter(|b| b.contains("<document>")).collect();
+        assert_eq!((report.len(), translation.len()), (1, 1));
+        assert!(!report[0].contains("chat_template_kwargs"));
+        assert!(translation[0].contains(r#""chat_template_kwargs":{"enable_thinking":false}"#));
     }
 
     #[test]

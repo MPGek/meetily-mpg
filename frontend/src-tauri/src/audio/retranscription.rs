@@ -4,6 +4,7 @@ use super::common::{
     create_transcript_segments, create_transcript_segments_with_source, write_transcripts_json,
 };
 use crate::api::TranscriptSegment;
+use crate::audio::token_assignment::Token;
 use crate::audio::audio_file::find_audio_file;
 use crate::audio::decoder::decode_audio_file;
 use crate::audio::vad::{get_speech_chunks_with_progress, merge_segments, VadConfig};
@@ -467,6 +468,10 @@ async fn run_retranscription<R: Runtime>(
     // Progress range: 30-80% for transcription
     let mut mic_transcripts: Vec<(String, f64, f64)> = Vec::new();
     let mut sys_transcripts: Vec<(String, f64, f64)> = Vec::new();
+    // Word tokens of each transcript above, on the recording clock, so the
+    // speaker analysis after Enhance can split rows at words (D7).
+    let mut mic_tokens: Vec<Option<serde_json::Value>> = Vec::new();
+    let mut sys_tokens: Vec<Option<serde_json::Value>> = Vec::new();
     let mut total_confidence = 0.0f32;
     let mut transcribed_count = 0;
 
@@ -502,7 +507,7 @@ async fn run_retranscription<R: Runtime>(
             continue;
         }
 
-        let (text, conf) = transcribe_segment(
+        let (text, conf, tokens) = transcribe_segment(
             segment,
             &whisper_engine,
             &parakeet_engine,
@@ -525,6 +530,7 @@ async fn run_retranscription<R: Runtime>(
                     trimmed
                 }
             );
+            mic_tokens.push(tokens_on_recording_clock(tokens, segment.start_timestamp_ms, segment.end_timestamp_ms));
             mic_transcripts.push((text, segment.start_timestamp_ms, segment.end_timestamp_ms));
             total_confidence += conf;
             transcribed_count += 1;
@@ -564,7 +570,7 @@ async fn run_retranscription<R: Runtime>(
                 continue;
             }
 
-            let (text, conf) = transcribe_segment(
+            let (text, conf, tokens) = transcribe_segment(
                 segment,
                 &whisper_engine,
                 &parakeet_engine,
@@ -587,6 +593,7 @@ async fn run_retranscription<R: Runtime>(
                         trimmed
                     }
                 );
+                sys_tokens.push(tokens_on_recording_clock(tokens, segment.start_timestamp_ms, segment.end_timestamp_ms));
                 sys_transcripts.push((text, segment.start_timestamp_ms, segment.end_timestamp_ms));
                 total_confidence += conf;
                 transcribed_count += 1;
@@ -622,6 +629,10 @@ async fn run_retranscription<R: Runtime>(
     if !is_stereo {
         mic_segments = create_transcript_segments(&mic_transcripts);
         sys_segments.clear();
+    }
+    // Segments come out in input order, one per transcript.
+    for (segment, tokens) in mic_segments.iter_mut().zip(mic_tokens).chain(sys_segments.iter_mut().zip(sys_tokens)) {
+        segment.tokens = tokens;
     }
 
     // Merge and sort by audio_start_time
@@ -701,8 +712,8 @@ async fn run_retranscription<R: Runtime>(
             carried_overrides += 1;
         }
         sqlx::query(
-            "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration, source_device, speaker_override_id)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration, source_device, speaker_override_id, tokens)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
         .bind(&segment.id)
         .bind(&meeting_id)
@@ -713,6 +724,7 @@ async fn run_retranscription<R: Runtime>(
         .bind(segment.duration)
         .bind(&segment.source_device)
         .bind(&override_id)
+        .bind(segment.tokens.as_ref().map(|t| t.to_string()))
         .execute(&mut *tx)
         .await
         .map_err(|e| anyhow!("Failed to insert transcript: {}", e))?;
@@ -1184,29 +1196,50 @@ pub fn resample_channel_to_16k(samples: &[f32], sample_rate: u32) -> Vec<f32> {
     }
 }
 
-/// Transcribe a single speech segment using the configured engine.
+/// Transcribe a single speech segment using the configured engine. Returns
+/// the text, a confidence and the segment-relative word tokens; the token
+/// calls decode exactly like the text-only ones (same parameters, same text
+/// cleanup), so Enhance text does not change.
 async fn transcribe_segment(
     segment: &crate::audio::vad::SpeechSegment,
     whisper_engine: &Option<Arc<WhisperEngine>>,
     parakeet_engine: &Option<Arc<ParakeetEngine>>,
     use_parakeet: bool,
     language: Option<String>,
-) -> Result<(String, f32)> {
+) -> Result<(String, f32, Vec<Token>)> {
     if use_parakeet {
         let engine = parakeet_engine.as_ref().unwrap();
-        let text = engine
-            .transcribe_audio(segment.samples.clone())
+        let (text, tokens) = engine
+            .transcribe_audio_with_tokens(segment.samples.clone())
             .await
             .map_err(|e| anyhow!("Parakeet transcription failed: {}", e))?;
-        Ok((text, 0.9f32))
+        Ok((text, 0.9f32, tokens))
     } else {
         let engine = whisper_engine.as_ref().unwrap();
-        let (text, conf, _) = engine
-            .transcribe_audio_with_confidence(segment.samples.clone(), language, None)
+        let (text, tokens, conf, _) = engine
+            .transcribe_audio_with_tokens(segment.samples.clone(), language, None)
             .await
             .map_err(|e| anyhow!("Whisper transcription failed: {}", e))?;
-        Ok((text, conf))
+        Ok((text, conf, tokens))
     }
+}
+
+/// Segment-relative tokens moved onto the recording clock and clamped to the
+/// segment, as the live transcription worker does. None when there are none.
+fn tokens_on_recording_clock(tokens: Vec<Token>, start_ms: f64, end_ms: f64) -> Option<serde_json::Value> {
+    if tokens.is_empty() {
+        return None;
+    }
+    let (start, end) = ((start_ms / 1000.0) as f32, (end_ms / 1000.0) as f32);
+    let shifted: Vec<Token> = tokens
+        .into_iter()
+        .map(|mut t| {
+            t.start = (t.start + start).min(end);
+            t.end = (t.end + start).min(end);
+            t
+        })
+        .collect();
+    serde_json::to_value(shifted).ok()
 }
 
 /// Pick the prior user override whose time range overlaps a newly transcribed
@@ -1299,6 +1332,16 @@ mod tests {
             best_overriding_override(None, Some(1.0), &prior).as_deref(),
             Some("alice")
         );
+    }
+
+    #[test]
+    fn tokens_move_onto_the_recording_clock() {
+        let word = |text: &str, start: f32, end: f32| Token { text: text.into(), start, end, refined: false };
+        let v = tokens_on_recording_clock(vec![word(" hello", 1.2, 1.6), word(" late", 11.8, 12.4)], 300_000.0, 312_000.0).unwrap();
+        let back: Vec<Token> = serde_json::from_value(v).unwrap();
+        assert!((back[0].start - 301.2).abs() < 1e-3 && (back[0].end - 301.6).abs() < 1e-3);
+        assert!((back[1].end - 312.0).abs() < 1e-3, "clamped to the segment end");
+        assert_eq!(tokens_on_recording_clock(Vec::new(), 0.0, 1000.0), None);
     }
 
     #[test]

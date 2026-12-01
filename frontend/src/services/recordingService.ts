@@ -28,6 +28,7 @@ import {
   type MicSwapFailedPayload,
   type RecordingState,
   type RecordingStoppedPayload,
+  type StopOutcome,
 } from '@/lib/ipc/recording';
 import {
   applyBlockSpeakerToCluster,
@@ -136,9 +137,9 @@ export class RecordingService {
   /**
    * Stop recording and save to file
    * @param savePath - Path to save audio file
-   * @returns Promise<void>
+   * @returns Which caller ran the shutdown (see StopOutcome)
    */
-  async stopRecording(savePath: string): Promise<void> {
+  async stopRecording(savePath: string): Promise<StopOutcome> {
     return stopRecording({
       args: { save_path: savePath }
     });
@@ -358,7 +359,7 @@ export class RecordingService {
   /**
    * List all registry speakers (for editor dropdowns).
    */
-  async listSpeakers(): Promise<Array<{ id: string; name: string; is_me: boolean }>> {
+  async listSpeakers(): Promise<Array<{ id: string; name: string; is_me: boolean; is_room?: boolean }>> {
     return listSpeakers();
   }
 

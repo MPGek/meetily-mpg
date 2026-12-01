@@ -310,6 +310,26 @@ pub async fn rename_speaker(
         .map_err(|e| format!("Failed to rename speaker: {}", e))
 }
 
+/// Mark or unmark a registry speaker as a meeting-room account
+/// (teams-speaker-turns D5). With a meeting id, that meeting's Teams names
+/// are re-derived at once under the new mark.
+#[tauri::command]
+pub async fn set_speaker_room(
+    speaker_id: String,
+    is_room: bool,
+    meeting_id: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<bool, String> {
+    let pool = state.db_manager.pool();
+    let found = SpeakerRepository::set_speaker_room(pool, &speaker_id, is_room)
+        .await
+        .map_err(|e| format!("Failed to mark the meeting room: {}", e))?;
+    if let (true, Some(meeting_id)) = (found, meeting_id) {
+        crate::audio::diarization::persist::clusters::refresh_transcript_row_matches(pool, &meeting_id).await?;
+    }
+    Ok(found)
+}
+
 /// Confirm an automatically recognized speaker binding as correct WITHOUT
 /// changing the name and WITHOUT re-enrolling voiceprints. When `scope_all` is
 /// true, flips the whole cluster to user provenance; otherwise also marks the
@@ -430,14 +450,16 @@ pub async fn verify_voiceprint(
         .map_err(|e| format!("Failed to verify voiceprint: {}", e))
 }
 
-/// Mark every prototype of a speaker as verified. Returns rows updated.
+/// Mark every prototype of a speaker as verified, or with `teams_only` only
+/// its Teams prototypes. Returns rows updated.
 #[tauri::command]
 pub async fn verify_speaker(
     speaker_id: String,
+    teams_only: Option<bool>,
     state: tauri::State<'_, AppState>,
 ) -> Result<u64, String> {
     let pool = state.db_manager.pool();
-    SpeakerRepository::verify_speaker(pool, &speaker_id)
+    SpeakerRepository::verify_speaker(pool, &speaker_id, teams_only.unwrap_or(false))
         .await
         .map_err(|e| format!("Failed to verify speaker voiceprints: {}", e))
 }
@@ -513,6 +535,16 @@ pub async fn replace_speaker(
             affected_clusters: r.affected_clusters,
             affected_transcripts: r.affected_transcripts,
         })
+}
+
+#[tauri::command]
+pub async fn delete_speaker(
+    speaker_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<bool, String> {
+    SpeakerRepository::delete_speaker(state.db_manager.pool(), &speaker_id)
+        .await
+        .map_err(|e| format!("Failed to delete speaker: {}", e))
 }
 
 #[derive(Debug, Serialize)]

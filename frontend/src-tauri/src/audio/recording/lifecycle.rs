@@ -24,6 +24,19 @@ use crate::audio::{default_output_device, parse_audio_device, RecordingManager};
 
 /// Tell the user when the start fell back from an unavailable requested or
 /// preferred mic to the system default (design D6).
+/// Follow the call's mute state for this recording (mic-mute-gate D2): any
+/// diarization mode, Windows only, when the preference is on.
+fn start_call_mute_gate(enabled: bool, session: &Arc<crate::audio::recording_state::RecordingState>) {
+    if enabled && cfg!(target_os = "windows") {
+        let clock_state = session.clone();
+        crate::audio::meeting_ui::call_mute::start_for_recording(Arc::new(move || {
+            clock_state.get_recording_duration().unwrap_or(0.0)
+        }));
+    } else {
+        crate::audio::meeting_ui::teams::observer::session_log("Recording started: call mute gate is off");
+    }
+}
+
 fn notify_mic_unavailable_at_start<R: Runtime>(app: &AppHandle<R>, resolved: &ResolvedMic) {
     if let Some(previous) = &resolved.fell_back_from {
         UserEvent::MicDeviceSwitched(MicDeviceSwitchedPayload {
@@ -54,16 +67,17 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
         return Err("Recording already in progress".to_string());
     }
 
-    // Validate that transcription models are available before starting recording
+    // A usable model must be downloaded; loading it happens in the transcription
+    // task after capture starts, so Start does not wait for it (recording-start spec).
     info!("🔍 Validating transcription model availability before starting recording...");
-    if let Err(validation_error) = transcription::validate_transcription_model_ready(&app).await {
+    if let Err(validation_error) = transcription::check_transcription_model_available(&app).await {
         error!("Model validation failed: {}", validation_error);
 
         // Emit error event for frontend - actionable: false to show toast instead of modal
         // (download progress is already shown in top-right toast)
         let _ = app.emit("transcription-error", serde_json::json!({
             "error": validation_error,
-            "userMessage": "Recording cannot start: Transcription model is still downloading. Please wait for the download to complete.",
+            "userMessage": format!("Recording cannot start: {}", validation_error),
             "actionable": false
         }));
 
@@ -78,15 +92,16 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     let mut manager = RecordingManager::new();
 
     // Load recording preferences to get auto_save AND device preferences
-    let (auto_save, preferred_mic_name, preferred_system_name) =
+    let (auto_save, preferred_mic_name, preferred_system_name, respect_call_mute) =
         match crate::audio::recording_preferences::load_recording_preferences(&app).await {
             Ok(prefs) => {
-                info!("📋 Loaded recording preferences: auto_save={}, preferred_mic={:?}, preferred_system={:?}",
-                      prefs.auto_save, prefs.preferred_mic_device, prefs.preferred_system_device);
+                info!("📋 Loaded recording preferences: auto_save={}, preferred_mic={:?}, preferred_system={:?}, respect_call_mute={}",
+                      prefs.auto_save, prefs.preferred_mic_device, prefs.preferred_system_device, prefs.respect_call_mute);
                 (
                     prefs.auto_save,
                     prefs.preferred_mic_device,
                     prefs.preferred_system_device,
+                    prefs.respect_call_mute,
                 )
             }
             Err(e) => {
@@ -94,7 +109,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
                     "Failed to load recording preferences, using defaults: {}",
                     e
                 );
-                (true, None, None)
+                (true, None, None, true)
             }
         };
 
@@ -190,6 +205,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     // The session's device events go to its recovery processor.
     let device_events = manager.take_device_event_receiver();
     let session = manager.get_state().clone();
+    start_call_mute_gate(respect_call_mute, &session);
 
     // Store the manager globally to keep it alive
     {
@@ -316,16 +332,17 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
         return Err("Recording already in progress".to_string());
     }
 
-    // Validate that transcription models are available before starting recording
+    // A usable model must be downloaded; loading it happens in the transcription
+    // task after capture starts, so Start does not wait for it (recording-start spec).
     info!("🔍 Validating transcription model availability before starting recording...");
-    if let Err(validation_error) = transcription::validate_transcription_model_ready(&app).await {
+    if let Err(validation_error) = transcription::check_transcription_model_available(&app).await {
         error!("Model validation failed: {}", validation_error);
 
         // Emit error event for frontend - actionable: false to show toast instead of modal
         // (download progress is already shown in top-right toast)
         let _ = app.emit("transcription-error", serde_json::json!({
             "error": validation_error,
-            "userMessage": "Recording cannot start: Transcription model is still downloading. Please wait for the download to complete.",
+            "userMessage": format!("Recording cannot start: {}", validation_error),
             "actionable": false
         }));
 
@@ -336,15 +353,16 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     // Load recording preferences to resolve devices and the auto-save setting.
     // The settings page persists the user's device choices here; they serve as
     // the fallback when the frontend does not send an explicit device name.
-    let (auto_save, preferred_mic_name, preferred_system_name) =
+    let (auto_save, preferred_mic_name, preferred_system_name, respect_call_mute) =
         match crate::audio::recording_preferences::load_recording_preferences(&app).await {
             Ok(prefs) => {
-                info!("📋 Loaded recording preferences: auto_save={}, preferred_mic={:?}, preferred_system={:?}",
-                      prefs.auto_save, prefs.preferred_mic_device, prefs.preferred_system_device);
+                info!("📋 Loaded recording preferences: auto_save={}, preferred_mic={:?}, preferred_system={:?}, respect_call_mute={}",
+                      prefs.auto_save, prefs.preferred_mic_device, prefs.preferred_system_device, prefs.respect_call_mute);
                 (
                     prefs.auto_save,
                     prefs.preferred_mic_device,
                     prefs.preferred_system_device,
+                    prefs.respect_call_mute,
                 )
             }
             Err(e) => {
@@ -352,7 +370,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
                     "Failed to load recording preferences, using defaults: {}",
                     e
                 );
-                (true, None, None)
+                (true, None, None, true)
             }
         };
 
@@ -389,6 +407,16 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     crate::audio::telemetry::clear_pipeline();
     crate::audio::telemetry::clear_asr();
     crate::audio::telemetry::clear_alignment();
+
+    // Teams observation needs a live session and the system channel it names.
+    let observe_teams = online_mode.is_online() && system_device.is_some();
+    if !observe_teams && crate::audio::diarization::config::teams_speaker_names_enabled() {
+        crate::audio::meeting_ui::teams::observer::session_log(&format!(
+            "Recording started without Teams observation: diarization mode {:?}{}",
+            online_mode,
+            if system_device.is_some() { "" } else { ", no system audio device" }
+        ));
+    }
 
     // The live diarization session owns its own state, models and drain task;
     // the engine hands back the sender the pipeline feeds (None when off).
@@ -427,6 +455,29 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     // The session's device events go to its recovery processor.
     let device_events = manager.take_device_event_receiver();
     let session = manager.get_state().clone();
+    start_call_mute_gate(respect_call_mute, &session);
+
+    // Started only now that recording time 0 exists, and clocked by the same
+    // state transcript times come from (teams-ui-speaker-names D1). The engine
+    // checks the opt-in setting.
+    if observe_teams {
+        // Meeting-room accounts keep their voiceprint names live
+        // (teams-speaker-turns D5); a room marked later applies at stop.
+        let rooms = match tauri::Manager::try_state::<crate::state::AppState>(&app) {
+            Some(state) => crate::database::repositories::speaker::SpeakerRepository::room_speaker_names(state.db_manager.pool())
+                .await
+                .unwrap_or_else(|e| {
+                    warn!("Could not load meeting rooms: {}", e);
+                    Vec::new()
+                }),
+            None => Vec::new(),
+        };
+        let clock_state = session.clone();
+        DiarizationEngine::start_teams_observer(
+            std::sync::Arc::new(move || clock_state.get_recording_duration().unwrap_or(0.0)),
+            rooms,
+        );
+    }
 
     // Store the manager globally to keep it alive
     {

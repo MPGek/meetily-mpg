@@ -36,11 +36,15 @@ When persisting exemplar embeddings for a meeting cluster, the system SHALL scop
 - **THEN** re-persisting one channel's cache SHALL NOT affect the other channel's cache rows
 
 ### Requirement: Per-meeting cluster-to-person mapping
-The system SHALL record the link between a meeting's speaker cluster label and a registry speaker in a `meeting_speakers` table (meeting_id, cluster_label, speaker_id, centroid, `matched_by` ('auto' or 'user'), match score). This table SHALL be the source of truth for speaker identity within a meeting; legacy `speaker_names` JSON and `transcripts.speaker_label` SHALL be retained only as display fallback and SHALL NOT be written by new flows.
+The system SHALL record the link between a meeting's speaker cluster label and a registry speaker in a `meeting_speakers` table (meeting_id, cluster_label, speaker_id, centroid, `matched_by` ('auto', 'teams' or 'user'), match score). This table SHALL be the source of truth for speaker identity within a meeting; legacy `speaker_names` JSON and `transcripts.speaker_label` SHALL be retained only as display fallback and SHALL NOT be written by new flows. Voiceprint recognition SHALL NOT overwrite a `'teams'` or `'user'` binding, and Teams attribution SHALL NOT overwrite a `'user'` binding.
 
 #### Scenario: User binding wins over auto-match
 - **WHEN** a cluster has `matched_by='user'` binding and recognition re-runs (e.g., after the expected-speaker list changes)
 - **THEN** the system SHALL NOT overwrite the user's binding
+
+#### Scenario: Teams binding wins over voiceprint recognition
+- **WHEN** a cluster has `matched_by='teams'` binding and voiceprint recognition re-runs
+- **THEN** the system SHALL NOT overwrite the Teams binding
 
 ### Requirement: Speaker enrollment on assignment
 When a user links a meeting cluster to a registry speaker (existing or newly created) with cluster-wide scope — including the "apply to all blocks of this speaker" option — the system SHALL enroll that cluster's cached exemplar embeddings as prototypes of the speaker by reparenting the best rows (longest duration first, capped at K=8 per enrollment). When a user assigns a speaker to a single transcript block (live or offline), the system SHALL enroll only the embeddings whose time windows overlap that block and whose capture channel matches the block's channel, capped at K=8; it SHALL NOT enroll cluster exemplars outside the block's time window. Every enrolled prototype row SHALL carry full provenance: `meeting_id`, `cluster_label`, `audio_start_time`, and `audio_end_time` of the source audio, so the prototype is playable and navigable in the Voiceprint Browser. Enrollment seeding SHALL be keyed by the underlying pipeline speaker identity and capture channel — embeddings from microphone and system channels SHALL never be mixed into the same seed set. Per-person prototype count SHALL be capped (64), pruning lowest-quality rows.
@@ -156,7 +160,7 @@ Because cluster centroids are cached in `meeting_speakers` and per-cluster exemp
 - **THEN** both SHALL survive re-match unchanged, regardless of what the refreshed row-level matches say
 
 ### Requirement: Speaker display name resolution
-Transcript queries SHALL resolve each transcript's display name by first checking the transcript's per-block speaker override (if any), then the transcript's own row-level automatic match (if any), then joining its meeting's `meeting_speakers` mapping to `speakers`, and finally falling back to legacy `transcripts.speaker_label` and then to the formatted cluster label. A row-level automatic match SHALL NOT take precedence over a per-block user override, nor over a cluster binding the user made (`matched_by='user'`). The cluster label SHALL remain stored on the transcript row unchanged. Transcript queries SHALL also return the provenance of the resolved name (user-assigned, auto-matched, or fallback) and, for auto-matched names, the match score of the level that resolved the name.
+Transcript queries SHALL resolve each transcript's display name in this order: the per-block speaker override; a cluster binding the user made (`matched_by='user'`); the row's Teams row-level match; a Teams cluster binding (`matched_by='teams'`); the row's voiceprint row-level match; a voiceprint cluster binding (`matched_by='auto'`); legacy `transcripts.speaker_label`; the formatted cluster label. The cluster label SHALL stay stored on the row unchanged. Queries SHALL also return the provenance of the resolved name (user-assigned, Teams-attributed, auto-matched, or fallback) and, for Teams-attributed and auto-matched names, the score of the level that resolved it.
 
 #### Scenario: Joined name displayed
 - **WHEN** a transcript's cluster is linked to registry speaker Alice via `meeting_speakers`
@@ -189,6 +193,18 @@ Transcript queries SHALL resolve each transcript's display name by first checkin
 #### Scenario: User-assigned name carries user provenance
 - **WHEN** a transcript's display name resolves through a `meeting_speakers` row with `matched_by='user'`
 - **THEN** transcript queries SHALL return the name together with 'user' provenance and no score
+
+#### Scenario: Teams row match outranks voiceprint evidence
+- **WHEN** a transcript has a Teams row-level match to Ivan, a voiceprint row-level match to Alex, and its cluster is auto-linked to Greg
+- **THEN** transcript queries SHALL return "Ivan" with Teams provenance
+
+#### Scenario: Teams cluster binding outranks a voiceprint row match
+- **WHEN** a transcript has no Teams row-level match, a voiceprint row-level match to Alex, and its cluster is bound to Ivan with `matched_by='teams'` and score 0.94
+- **THEN** transcript queries SHALL return "Ivan" with Teams provenance and the 0.94 score
+
+#### Scenario: User decisions outrank Teams
+- **WHEN** a transcript has a Teams row-level match to Ivan and either a per-block override to Bob or a user-bound cluster to Bob
+- **THEN** transcript queries SHALL return "Bob" with user provenance
 
 ### Requirement: Per-block speaker override
 The system SHALL allow relabeling a single transcript block to a registry speaker (existing or newly created) without affecting the rest of its cluster. Block-level assignment SHALL store a per-transcript override that takes precedence over the cluster mapping at display time, SHALL NOT modify `meeting_speakers`, and SHALL NOT enroll the cluster's exemplars wholesale; it SHALL enroll only the embeddings overlapping the block's time window on the block's channel, per "Speaker enrollment on assignment". Auto-recognition and re-match SHALL NOT overwrite block overrides.
@@ -250,7 +266,7 @@ The storage statistics command SHALL additionally report total stored audio-clip
 - **THEN** the audio portion of the summary SHALL show zero without error
 
 ### Requirement: Confirm an auto-assigned binding as correct
-The system SHALL let the user confirm that an automatically recognized speaker binding is correct without changing the name. Confirming SHALL flip the binding to user provenance: for a cluster-binding share, `meeting_speakers.matched_by` SHALL become `'user'` and `match_score` SHALL be cleared; for a single-block override, the block SHALL be marked overridden so it reads as user provenance. Confirming SHALL NOT re-enroll or duplicate the already-present voiceprint.
+The system SHALL let the user confirm that an automatically assigned speaker name — recognized from a voiceprint or taken from the Teams call window — is correct without changing the name. Confirming SHALL confirm the speaker the block displays, resolved in the same order as the transcript display. Confirming SHALL flip the binding to user provenance: when the block's cluster is bound to the displayed speaker, `meeting_speakers.matched_by` SHALL become `'user'` and `match_score` SHALL be cleared; for a single-block confirmation, or when the cluster is bound to a different speaker, the block SHALL be overridden to the displayed speaker so it reads as user provenance. Confirming SHALL NOT re-enroll or duplicate the already-present voiceprint.
 
 #### Scenario: Confirm a recognized cluster binding
 - **WHEN** a cluster is auto-bound to "Alice" with a match score and the user confirms it is correct
@@ -259,6 +275,14 @@ The system SHALL let the user confirm that an automatically recognized speaker b
 #### Scenario: Confirm a recognized single block
 - **WHEN** a single transcript block is auto-bound to "Alice" with user confirmation
 - **THEN** the block SHALL be marked as user-confirmed and SHALL render with plain "Alice", losing the `(auto)` decoration
+
+#### Scenario: Confirm a Teams-named block
+- **WHEN** a block shows "Ivan (Teams)" from a Teams row match while its cluster is auto-bound to "Alex", and the user confirms it
+- **THEN** the block SHALL render plain "Ivan" as user provenance, and the cluster binding to "Alex" SHALL remain an automatic binding
+
+#### Scenario: Cluster-wide confirm of a row-level name confirms only the block
+- **WHEN** the displayed name of a block comes from its row match and differs from its cluster's binding, and the user confirms it for all blocks
+- **THEN** only that block SHALL be overridden to the displayed speaker and the cluster binding SHALL NOT change
 
 #### Scenario: Confirmation does not duplicate prototypes
 - **WHEN** the user confirms an auto-assigned binding whose speaker already has enrolled prototypes
@@ -323,3 +347,67 @@ The system SHALL NOT store two voiceprints for the same registry speaker that co
 #### Scenario: The kept copy preserves verification and clip
 - **WHEN** duplicates are collapsed and only one copy is verified while a different copy has an audio clip
 - **THEN** the surviving row SHALL be verified and SHALL carry an audio clip
+
+### Requirement: Delete a registry speaker
+The system SHALL let the user delete a registry speaker. Deletion SHALL remove the speaker, its voiceprint prototypes and its expected-speaker entries, and SHALL leave no meeting, cluster or transcript row referring to it. Every place that named the deleted speaker SHALL fall back to the next display source as if that speaker had never been assigned. Deleting a speaker that does not exist SHALL change nothing and report that nothing was deleted.
+
+#### Scenario: Speaker and prototypes removed
+- **WHEN** the user deletes "mar", who has 3 prototypes and is in the expected-speaker list of meeting M1
+- **THEN** "mar" SHALL no longer appear in the registry, the person picker or the meeting-room list, its 3 prototypes SHALL be gone, and M1's expected-speaker list SHALL no longer contain it
+
+#### Scenario: Auto-matched clusters become anonymous and are re-matched
+- **WHEN** cluster SPEAKER_01 of meeting M1 was auto-matched to the deleted speaker and its centroid is cached
+- **THEN** SPEAKER_01 SHALL be unbound and M1 SHALL be re-matched against the remaining prototypes, so the cluster takes another speaker's name if one matches or the cluster label otherwise
+
+#### Scenario: Manual and Teams bindings are cleared
+- **WHEN** cluster SPEAKER_00 of meeting M1 was bound to the deleted speaker manually or from Teams
+- **THEN** SPEAKER_00 SHALL become anonymous with no binding provenance, SHALL display its next display source (Teams row name, per-row auto match, or cluster label), and SHALL be eligible for automatic re-matching
+
+#### Scenario: Block overrides and per-row matches are cleared
+- **WHEN** a transcript row carried a block override, a Teams row attribution or a per-row auto match pointing at the deleted speaker
+- **THEN** that reference SHALL be cleared, the row SHALL display its next display source, and its provenance SHALL NOT be reported as a manual or Teams assignment
+
+#### Scenario: Deleting a missing speaker is a no-op
+- **WHEN** the user deletes a speaker id that no longer exists
+- **THEN** no data SHALL change and the operation SHALL report that nothing was deleted
+
+#### Scenario: Name can be reused after deletion
+- **WHEN** the user deletes "Alex Shingel" and later names a cluster "Alex Shingel"
+- **THEN** the system SHALL create a new registry speaker with no prototypes from the old one
+
+### Requirement: Voiceprints record whether Teams supplied them
+Each enrolled voiceprint SHALL record whether it was enrolled from Teams activity. Voiceprints from user actions and those stored before this change SHALL carry no Teams mark. Verifying a voiceprint SHALL keep its mark. Reconfirming a voiceprint to a speaker SHALL clear it. When duplicate voiceprints of a speaker are reduced to one, the kept one SHALL carry no Teams mark if any copy had none.
+
+#### Scenario: Existing voiceprints unmarked
+- **WHEN** the app upgrades a database holding Alice's 8 prototypes
+- **THEN** none of them SHALL carry the Teams mark
+
+#### Scenario: Verified Teams voiceprint keeps its mark
+- **WHEN** the user verifies one of Ivan's Teams voiceprints
+- **THEN** it SHALL be verified and still marked as from Teams
+
+#### Scenario: Reconfirm clears the mark
+- **WHEN** the user reconfirms one of Ivan's rejected Teams voiceprints to Marina
+- **THEN** it SHALL become Marina's prototype without the Teams mark
+
+#### Scenario: User copy wins over a Teams copy
+- **WHEN** Ivan holds a Teams voiceprint and the user's binding of the same cluster enrolls the same audio window and embedding for Ivan
+- **THEN** Ivan SHALL hold one voiceprint for that window, without the Teams mark
+
+### Requirement: Cap pruning removes Teams voiceprints first
+When a speaker exceeds the per-person prototype cap, the system SHALL prune unverified Teams voiceprints first, then other unverified voiceprints, then verified ones; within each group the shortest first.
+
+#### Scenario: Teams flood spares the user's voiceprints
+- **WHEN** Ivan holds 64 prototypes, 10 of them verified and 20 unverified from user corrections, and a stop enrolls 8 more Teams voiceprints
+- **THEN** 8 unverified Teams voiceprints SHALL be pruned, and all 30 user voiceprints SHALL remain
+
+#### Scenario: Verified Teams voiceprints outlast unverified user ones
+- **WHEN** a speaker over the cap has no unverified Teams voiceprints left but has unverified user voiceprints and verified Teams voiceprints
+- **THEN** the unverified user voiceprints SHALL be pruned before the verified Teams ones
+
+### Requirement: A user's cluster binding demotes Teams voiceprints from that cluster
+When the user binds a cluster to a speaker, Teams voiceprints that another speaker holds from that meeting's same cluster and channel SHALL be demoted to unconfirmed caches, like any other speaker's prototypes from that cluster.
+
+#### Scenario: Live rename overrides Teams
+- **WHEN** Teams enrolled voiceprints for Ivan from cluster SPEAKER_03, and the user renamed SPEAKER_03 to Alex during the recording
+- **THEN** after the stop Ivan SHALL hold no voiceprint from SPEAKER_03 of that meeting

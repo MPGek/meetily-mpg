@@ -317,6 +317,14 @@ impl AudioMixerRingBuffer {
 }
 
 /// Interleave mic and system audio into stereo: [mic₀, sys₀, mic₁, sys₁, ...]
+/// Replace mic samples with silence while the call is muted (mic-mute-gate).
+/// The length is kept: the mic/sys alignment counts samples.
+fn silence_if_muted(device_type: &DeviceType, muted: bool, data: &mut [f32]) {
+    if muted && *device_type == DeviceType::Microphone {
+        data.fill(0.0);
+    }
+}
+
 fn interleave_stereo(mic: &[f32], sys: &[f32]) -> Vec<f32> {
     let max_len = mic.len().max(sys.len());
     let mut stereo = Vec::with_capacity(max_len * 2);
@@ -1133,7 +1141,7 @@ impl AudioPipeline {
             )
             .await
             {
-                Ok(Some(chunk)) => {
+                Ok(Some(mut chunk)) => {
                     // Mic switch: the old mic stream was detached. Close its
                     // speech and open a gap (before the flush range check).
                     if chunk.chunk_id == MIC_DISCONTINUITY_CHUNK_ID {
@@ -1200,6 +1208,23 @@ impl AudioPipeline {
                         self.close_mic_gap(&chunk);
                         self.last_mic_chunk_end = Some(chunk.timestamp);
                     }
+
+                    // STEP 0.5: live input level for the status lines, measured
+                    // on the captured samples before the call mute gate, so the
+                    // MIC bar still shows talking while muted (mic-mute-gate D3).
+                    if let Some(telemetry) = self.telemetry.as_deref() {
+                        telemetry
+                            .channel(&chunk.device_type)
+                            .set_level(&chunk.data);
+                    }
+
+                    // STEP 0.6: call mute gate. Silence keeps the sample count,
+                    // so VAD, recording and diarization see a muted mic as quiet.
+                    silence_if_muted(
+                        &chunk.device_type,
+                        crate::audio::meeting_ui::call_mute::is_muted(),
+                        &mut chunk.data,
+                    );
 
                     // STEP 1: Accumulate mono audio into per-source VAD buffer
                     let (vad_buffer, real_base) = match chunk.device_type {
@@ -1312,15 +1337,6 @@ impl AudioPipeline {
                                 warn!("⚠️ VAD error: {}", e);
                             }
                         }
-                    }
-
-                    // STEP 1.5: live input level for the status lines. Measured
-                    // on the mono samples this channel is actually using, before
-                    // they move into the recording ring buffer.
-                    if let Some(telemetry) = self.telemetry.as_deref() {
-                        telemetry
-                            .channel(&chunk.device_type)
-                            .set_level(&chunk.data);
                     }
 
                     // STEP 2: Add mono audio to ring buffer for recording (move, no clone)
@@ -1724,6 +1740,19 @@ mod tests {
 
     /// One 600 ms mixing window at 48 kHz: the dead band of the gap fill.
     const WINDOW: usize = 28_800;
+
+    #[test]
+    fn call_mute_silences_only_the_mic_and_keeps_length() {
+        let mut mic = vec![0.5f32; 480];
+        silence_if_muted(&DeviceType::Microphone, false, &mut mic);
+        assert!(mic.iter().all(|&s| s == 0.5), "unmuted mic untouched");
+        silence_if_muted(&DeviceType::Microphone, true, &mut mic);
+        assert_eq!(mic.len(), 480);
+        assert!(mic.iter().all(|&s| s == 0.0), "muted mic is silent");
+        let mut sys = vec![0.5f32; 480];
+        silence_if_muted(&DeviceType::System, true, &mut sys);
+        assert!(sys.iter().all(|&s| s == 0.5), "system never gated");
+    }
 
     #[test]
     fn mic_gap_fill_is_zero_when_system_audio_covered_the_gap() {

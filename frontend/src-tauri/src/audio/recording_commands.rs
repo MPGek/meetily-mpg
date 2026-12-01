@@ -24,7 +24,7 @@ use super::online_diarization::{DiarizationMode, OnlineDiarizationStatus};
 pub use super::recording::lifecycle::{
     start_recording_with_devices_and_meeting, start_recording_with_meeting_name,
 };
-pub use super::recording::stop::stop_recording;
+pub use super::recording::stop::{stop_recording, StopOutcome};
 
 // Re-export TranscriptUpdate for backward compatibility
 pub use super::transcription::TranscriptUpdate;
@@ -303,6 +303,8 @@ pub struct PipelineStatus {
     pub sample_rate: u32,
     pub mic: crate::audio::telemetry::ChannelPipelineFill,
     pub sys: crate::audio::telemetry::ChannelPipelineFill,
+    /// Call mute state of the microphone (mic-mute-gate D4).
+    pub mic_mute: crate::audio::telemetry::MicMute,
 }
 
 /// Diarization's model identity, readiness and block-queue activity.
@@ -363,12 +365,14 @@ pub async fn get_recording_telemetry() -> Result<RecordingTelemetry, String> {
                 sample_rate: pipeline.sample_rate(),
                 mic,
                 sys,
+                mic_mute: crate::audio::telemetry::mic_mute(),
             }
         }
         None => PipelineStatus {
             sample_rate: 0,
             mic: Default::default(),
             sys: Default::default(),
+            mic_mute: crate::audio::telemetry::mic_mute(),
         },
     };
 

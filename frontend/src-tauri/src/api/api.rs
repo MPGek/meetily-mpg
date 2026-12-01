@@ -159,6 +159,8 @@ pub struct MeetingTranscript {
     pub speaker_matched_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speaker_match_score: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaker_teams_count: Option<i64>,
 }
 
 /// Meeting metadata without transcripts (for pagination)
@@ -243,8 +245,7 @@ async fn get_auth_token<R: Runtime>(app: &AppHandle<R>) -> Option<String> {
     match store.get("authToken") {
         Some(token) => {
             if let Some(token_str) = token.as_str() {
-                let truncated = token_str.chars().take(20).collect::<String>();
-                log_info!("Found auth token: {}", truncated);
+                log_info!("Found auth token");
                 Some(token_str.to_string())
             } else {
                 log_warn!("Auth token is not a string");
@@ -990,6 +991,7 @@ pub async fn api_get_meeting_transcripts<R: Runtime>(
                     speaker_label: t.speaker_label,
                     speaker_matched_by: t.speaker_matched_by,
                     speaker_match_score: t.speaker_match_score,
+                    speaker_teams_count: t.speaker_teams_count,
                 })
                 .collect::<Vec<_>>();
 
@@ -1347,22 +1349,49 @@ pub async fn debug_backend_connection<R: Runtime>(app: AppHandle<R>) -> Result<S
     }
 }
 
+fn parse_external_url(raw: &str) -> Result<url::Url, String> {
+    let url = url::Url::parse(raw).map_err(|_| "Invalid external URL".to_string())?;
+    if url.scheme() != "https" || url.host_str().is_none() {
+        return Err("Only HTTPS external URLs are allowed".to_string());
+    }
+    Ok(url)
+}
+
 #[tauri::command]
 pub async fn open_external_url(url: String) -> Result<(), String> {
     use std::process::Command;
 
-    let result = if cfg!(target_os = "windows") {
-        Command::new("cmd").args(["/C", "start", &url]).output()
+    let url = parse_external_url(&url)?;
+    // Not `cmd /C start`: cmd would split the URL at `&` and run the rest as a command.
+    let program = if cfg!(target_os = "windows") {
+        "explorer"
     } else if cfg!(target_os = "macos") {
-        Command::new("open").arg(&url).output()
+        "open"
     } else {
-        // Linux and other Unix-like systems
-        Command::new("xdg-open").arg(&url).output()
+        "xdg-open"
     };
+    // spawn, not output: a launcher may wait for the browser.
+    Command::new(program)
+        .arg(url.as_str())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed to open URL: {}", e))
+}
 
-    match result {
-        Ok(_) => Ok(()),
-        Err(e) => Err(format!("Failed to open URL: {}", e)),
+#[cfg(test)]
+mod external_url_tests {
+    use super::parse_external_url;
+
+    #[test]
+    fn external_url_keeps_https_query_and_rejects_other_schemes() {
+        let raw = "https://example.invalid/path?a=1&b=2&literal=%25PATH%25#section";
+        assert_eq!(parse_external_url(raw).unwrap().as_str(), raw);
+        for bad in [
+            "", "not a URL", "/relative", "https://", "http://example.invalid",
+            "javascript:alert(1)", "file:///C:/Windows/System32/cmd.exe",
+        ] {
+            assert!(parse_external_url(bad).is_err(), "accepted {bad:?}");
+        }
     }
 }
 

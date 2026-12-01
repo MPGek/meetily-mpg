@@ -466,7 +466,13 @@ impl SummaryService {
         ) = if provider == LLMProvider::CustomOpenAI {
             match SettingsRepository::get_custom_openai_config(pool).await {
                 Ok(Some(config)) => {
-                    info!("✓ Using custom OpenAI endpoint: {}", config.endpoint);
+                    // Origin only: the log file is kept, and endpoint URLs can carry credentials.
+                    info!(
+                        "✓ Using custom OpenAI endpoint: {}",
+                        url::Url::parse(&config.endpoint)
+                            .map(|u| u.origin().ascii_serialization())
+                            .unwrap_or_else(|_| "<invalid-url>".into())
+                    );
                     (
                         Some(config.endpoint),
                         config.api_key,

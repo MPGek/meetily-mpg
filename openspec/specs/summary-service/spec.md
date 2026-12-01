@@ -15,18 +15,22 @@ The system SHALL support summarization via 5+ LLM providers: Ollama (local), Ope
 - **THEN** system sends the transcript to OpenAI's API and returns a markdown summary
 
 ### Requirement: Transcript chunking for large inputs
-The system SHALL split transcripts into chunks that fit within the model's token threshold when the full text exceeds available context. Every character of the transcript SHALL appear in at least one chunk, including when a chunk is shortened to end at a sentence or word boundary, and chunking SHALL always make forward progress so it terminates for any chunk size and overlap. Each chunk's output SHALL be cleaned of model reasoning before it is combined. A chunk that fails SHALL be retried once; if it fails again, the whole summary run SHALL fail with a user-visible error and no partial summary SHALL be published.
+The system SHALL split transcripts into chunks that fit within the model's token threshold when the full text exceeds available context. A chunk shortened to end at a boundary SHALL prefer a line break, then a sentence boundary, then a word boundary, so that chunks normally start at the beginning of a speaker turn. Every character of the transcript SHALL appear in at least one chunk, including when a chunk is shortened to end at a line, sentence or word boundary, and chunking SHALL always make forward progress so it terminates for any chunk size and overlap. Each chunk's output SHALL be cleaned of model reasoning before it is combined. A chunk that fails SHALL be retried once; if it fails again, the whole summary run SHALL fail with a user-visible error and no partial summary SHALL be published.
 
 #### Scenario: Chunk 50K-word transcript for Ollama
 - **WHEN** transcript text exceeds the available token budget (context_size - 300)
 - **THEN** system splits into sequential chunks and processes each, combining results
+
+#### Scenario: Chunk ends at a line break
+- **WHEN** a chunk's size limit falls inside a speaker turn and a line break lies before it, further from the chunk start than the overlap
+- **THEN** the chunk ends right after that line break and the next chunk starts with the following turn's `[MM:SS] Label:` prefix
 
 #### Scenario: Boundary snap-back longer than the overlap loses no text
 - **WHEN** a chunk's last sentence boundary (". ") lies further back from the chunk's size limit than the configured overlap
 - **THEN** the text between that boundary and the size limit SHALL appear at the start of the next chunk rather than being skipped
 
 #### Scenario: Boundary inside the overlap is not used
-- **WHEN** the only sentence or word boundary in a chunk lies within the overlap length from the chunk's start
+- **WHEN** the only line, sentence or word boundary in a chunk lies within the overlap length from the chunk's start
 - **THEN** the system SHALL end the chunk at its size limit instead of at that boundary, so the next chunk still starts after the current one
 
 #### Scenario: Overlap equal to the chunk size still terminates
@@ -171,6 +175,32 @@ Requests to Ollama's OpenAI-compatible chat endpoint SHALL ask for reasoning to 
 - **WHEN** a summary stage calls OpenAI, Groq, OpenRouter, or a custom OpenAI-compatible endpoint
 - **THEN** the request body does not contain `reasoning_effort`
 
+### Requirement: Custom OpenAI mechanical stages ask the template to skip thinking
+Requests to a custom OpenAI-compatible endpoint for the translation and English-normalization stages SHALL include `chat_template_kwargs: {"enable_thinking": false}`. Requests for the final-report and chunk stages, and requests to any other provider, SHALL NOT include `chat_template_kwargs`.
+
+#### Scenario: Translation stage skips thinking
+- **WHEN** the translation stage calls a custom OpenAI-compatible endpoint
+- **THEN** the request body carries `chat_template_kwargs: {"enable_thinking": false}`
+
+#### Scenario: Report stage keeps the server's reasoning setting
+- **WHEN** the final-report stage calls a custom OpenAI-compatible endpoint
+- **THEN** the request body does not contain `chat_template_kwargs`
+
+#### Scenario: Other providers are unchanged
+- **WHEN** a summary stage calls OpenAI, Groq, OpenRouter, or Ollama
+- **THEN** the request body does not contain `chat_template_kwargs`
+
+### Requirement: Rejected template kwargs fall back to one plain request
+If a custom OpenAI-compatible endpoint rejects `chat_template_kwargs` with HTTP 400 or 422 and an error body that names the field, the system SHALL send the request once more without the field. Other errors SHALL be surfaced without a second request.
+
+#### Scenario: Endpoint rejects the field
+- **WHEN** the endpoint answers a translation or normalization request with HTTP 400 and an error body naming `chat_template_kwargs`
+- **THEN** the system sends one more request with the same messages and without `chat_template_kwargs`, and uses that response
+
+#### Scenario: Unrelated 400 is surfaced
+- **WHEN** the endpoint answers with HTTP 400 for a reason that does not name `chat_template_kwargs`
+- **THEN** the error is surfaced without a second request
+
 ### Requirement: Only the current run determines a meeting's summary state
 For each meeting, the most recently started summary run SHALL be the only run whose completion, failure, or cancellation changes the meeting's stored summary status and result. A run's side effects on completion, including renaming the meeting from the summary title, SHALL happen only when that run's completion is recorded.
 
@@ -185,3 +215,51 @@ For each meeting, the most recently started summary run SHALL be the only run wh
 #### Scenario: Transcript save fails at start
 - **WHEN** starting a run fails because the transcript data cannot be saved
 - **THEN** the start request returns an error and the run is recorded as failed, not left pending
+
+### Requirement: Summary prompts explain speaker labels
+Every summary stage that reads transcript text (chunk and final report) SHALL tell the model four things:
+- `Me` is the recording owner.
+- A label ending in `(?)` is an automatic guess that may be wrong.
+- When the content contradicts such a label, the model SHALL trust the content.
+- `[mic]` marks a speaker on the recording owner's side: the owner or someone in the same room.
+
+The combine stage SHALL keep any uncertainty wording it receives.
+
+#### Scenario: Single-pass summary
+- **WHEN** a transcript is summarized in a single pass
+- **THEN** the final-report prompt contains the speaker-label explanation
+
+#### Scenario: Chunked summary
+- **WHEN** a long transcript is summarized in chunks
+- **THEN** every chunk prompt and the final-report prompt contain the speaker-label explanation
+
+### Requirement: Uncertain attributions are not stated as fact
+The summary prompts SHALL instruct the model to word decisions, statements and action items from a `(?)`-labeled speaker as uncertain (for example "probably Boris"), or to describe the speaker without a name. The uncertainty SHALL be written as prose, not as the `(?)` marker, so that it survives the translation stage.
+
+#### Scenario: Action item from an auto-matched speaker
+- **WHEN** a turn labeled `Boris (?)` says "I'll send the draft tomorrow"
+- **THEN** the prompt instructs the model to attribute the action item as uncertain (e.g. "probably Boris") rather than to "Boris" outright
+
+### Requirement: Final report applies analysis rules
+The final-report system prompt SHALL instruct the model to:
+- work out who is who before writing and never merge two people who share a first name;
+- treat as decisions only what the group agreed or the person in charge confirmed, and report proposals and disputed claims as proposals;
+- report the final state of a decision that was later revised or cancelled;
+- name as an action-item owner the person who will do the task, include only committed or assigned tasks, and write "Not specified" when no due date was stated;
+- never turn a garbled transcript fragment into a name, product, number or date;
+- keep stated numbers, metrics, estimates, dates and system names exactly.
+
+#### Scenario: Proposal is not reported as a decision
+- **WHEN** a participant proposes an approach and nobody agrees to it
+- **THEN** the prompt instructs the model to report it as a proposal ("X proposed ...; not agreed"), not under decisions
+
+#### Scenario: Owner is the doer
+- **WHEN** one participant asks another to talk to a colleague
+- **THEN** the prompt instructs the model to give the action item to the participant who will have the talk
+
+### Requirement: Standard meeting template lists open questions
+The built-in Standard Meeting template SHALL contain an "Open Questions and Proposals" section listing unagreed proposals, disputed points and open questions with who raised each, and its Discussion Highlights instruction SHALL ask for every substantive topic with positions, numbers and outcome.
+
+#### Scenario: Standard template sections
+- **WHEN** the Standard Meeting template is loaded
+- **THEN** its sections are Summary, Key Decisions, Action Items, Discussion Highlights, and Open Questions and Proposals

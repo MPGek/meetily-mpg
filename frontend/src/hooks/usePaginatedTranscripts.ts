@@ -51,6 +51,7 @@ function convertTranscriptsToSegments(transcripts: Transcript[]): TranscriptSegm
         speaker_label: t.speaker_label,
         speaker_matched_by: t.speaker_matched_by,
         speaker_match_score: t.speaker_match_score,
+        speaker_teams_count: t.speaker_teams_count,
     }));
 }
 

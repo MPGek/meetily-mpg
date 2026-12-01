@@ -91,6 +91,9 @@ pub use diarization::streaming::reconcile as live_diarization_reconcile;
 // Self-contained voiceprint audio clips (voiceprint-audio-clips-and-verification)
 pub mod voiceprint_clips;
 
+// Speaker names read from meeting apps' own UI (teams-ui-speaker-names)
+pub mod meeting_ui;
+
 // Live recording telemetry: gated buffer fills + model activity
 // (online-diarization-telemetry)
 pub mod telemetry;

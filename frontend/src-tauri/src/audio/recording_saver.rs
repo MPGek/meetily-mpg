@@ -8,8 +8,7 @@ use tokio::sync::mpsc;
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::audio_processing::create_meeting_folder;
-use super::encode::run_ffmpeg_with_timeout;
-use super::ffmpeg::find_ffmpeg_path;
+use super::encode::probe_audio_duration;
 use super::incremental_saver::IncrementalAudioSaver;
 use super::recording_state::AudioChunk;
 
@@ -238,7 +237,7 @@ impl RecordingSaver {
                         // Add chunk to incremental saver
                         if let Some(saver_arc) = &incremental_saver_arc {
                             let mut saver_guard = saver_arc.lock().await;
-                            if let Err(e) = saver_guard.add_chunk(chunk) {
+                            if let Err(e) = saver_guard.add_chunk(chunk).await {
                                 error!("Failed to add chunk to incremental saver: {}", e);
                             }
                         } else {
@@ -683,96 +682,6 @@ fn build_audio_warning(
         });
     }
 
-    None
-}
-
-/// Probe the duration (seconds) of a media file using the bundled ffprobe
-/// (with an ffmpeg `-i` Duration parse as fallback). Never fail the caller:
-/// logs and returns None on any error, timeout, or unparseable output.
-fn probe_audio_duration(file: &Path) -> Option<f64> {
-    const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-    let ffmpeg_path = find_ffmpeg_path()?;
-    let ffprobe_path = {
-        let name = if cfg!(target_os = "windows") {
-            "ffprobe.exe"
-        } else {
-            "ffprobe"
-        };
-        ffmpeg_path.with_file_name(name)
-    };
-
-    if ffprobe_path.exists() {
-        let mut command = std::process::Command::new(&ffprobe_path);
-        command
-            .args([
-                "-v",
-                "error",
-                "-show_entries",
-                "format=duration",
-                "-of",
-                "default=noprint_wrappers=1:nokey=1",
-                file.to_str().unwrap_or(""),
-            ])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
-        if let Ok(output) = run_ffmpeg_with_timeout(command, None, PROBE_TIMEOUT) {
-            if output.status.success() {
-                if let Ok(s) = String::from_utf8(output.stdout) {
-                    if let Ok(parsed) = s.trim().parse::<f64>() {
-                        if parsed.is_finite() && parsed > 0.0 {
-                            return Some(parsed);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Fallback: parse "Duration: HH:MM:SS.xx" from `ffmpeg -i <file>` stderr.
-    let mut command = std::process::Command::new(&ffmpeg_path);
-    command
-        .args(["-i", file.to_str().unwrap_or("")])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    if let Ok(output) = run_ffmpeg_with_timeout(command, None, PROBE_TIMEOUT) {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        for line in stderr.lines() {
-            if let Some(idx) = line.find("Duration: ") {
-                let rest = &line[idx + "Duration: ".len()..];
-                let duration_str = rest.split(',').next().unwrap_or("").trim();
-                let parts: Vec<&str> = duration_str.split(':').collect();
-                if parts.len() == 3 {
-                    if let (Ok(h), Ok(m), Ok(s)) = (
-                        parts[0].parse::<f64>(),
-                        parts[1].parse::<f64>(),
-                        parts[2].parse::<f64>(),
-                    ) {
-                        let total = h * 3600.0 + m * 60.0 + s;
-                        if total.is_finite() && total > 0.0 {
-                            return Some(total);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    warn!(
-        "Failed to probe audio duration for {} (probe failures never fail the save)",
-        file.display()
-    );
     None
 }
 

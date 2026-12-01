@@ -51,7 +51,30 @@ impl TranscriptionEngine {
 // MODEL VALIDATION AND INITIALIZATION
 // ============================================================================
 
-/// Validate that transcription models (Whisper or Parakeet) are ready before starting recording
+/// Fast start-time check: a usable model is downloaded and not mid-download.
+/// Loads nothing; the transcription task loads the model after capture has
+/// started (recording-start spec, responsive-recording-start D3).
+pub async fn check_transcription_model_available<R: Runtime>(
+    app: &AppHandle<R>,
+) -> Result<(), String> {
+    let status = super::commands::check_active_transcription_model_ready(app.clone()).await?;
+    if status.ready {
+        Ok(())
+    } else if status.downloading {
+        Err(format!(
+            "The {} transcription model is still downloading. Please wait for it to complete.",
+            status.provider
+        ))
+    } else {
+        Err(format!(
+            "No {} transcription model is downloaded. Please download a model from the settings.",
+            status.provider
+        ))
+    }
+}
+
+/// Validate that transcription models (Whisper or Parakeet) are ready, loading
+/// the configured model into memory when it is not resident yet.
 pub async fn validate_transcription_model_ready<R: Runtime>(
     app: &AppHandle<R>,
 ) -> Result<(), String> {

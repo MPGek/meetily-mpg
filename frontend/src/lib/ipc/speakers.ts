@@ -18,6 +18,8 @@ export interface Speaker {
   is_me: boolean;
   created_at: string;
   updated_at: string;
+  /** A meeting-room account: named by voiceprint, not by the Teams account. */
+  is_room?: boolean;
 }
 
 /** The registry speaker now bound to a meeting cluster. */
@@ -55,6 +57,17 @@ export interface RenameSpeakerArgs {
 
 export async function renameSpeaker(args: RenameSpeakerArgs): Promise<boolean> {
   return invokeTyped<boolean, RenameSpeakerArgs>('rename_speaker', args);
+}
+
+export interface SetSpeakerRoomArgs {
+  speakerId: string;
+  isRoom: boolean;
+  /** Re-derive this meeting's Teams names under the new mark. */
+  meetingId?: string;
+}
+
+export async function setSpeakerRoom(args: SetSpeakerRoomArgs): Promise<boolean> {
+  return invokeTyped<boolean, SetSpeakerRoomArgs>('set_speaker_room', args);
 }
 
 /** Pass `speakerId` to bind an existing person, or `newName` to create one. */
@@ -149,6 +162,11 @@ export async function replaceSpeaker(args: ReplaceSpeakerArgs): Promise<ReplaceS
   return invokeTyped<ReplaceSpeakerResult, ReplaceSpeakerArgs>('replace_speaker', args);
 }
 
+/** Removes the speaker from the registry; its meeting bindings become anonymous. */
+export async function deleteSpeaker(args: { speakerId: string }): Promise<boolean> {
+  return invokeTyped<boolean, { speakerId: string }>('delete_speaker', args);
+}
+
 export interface PreviewReplaceSpeakerArgs {
   source: string;
 }
@@ -179,6 +197,8 @@ export interface VoiceprintRow {
   has_audio: boolean;
   /** 0 = unverified, 1 = user-confirmed. */
   is_verified: number;
+  /** 1 = enrolled from Teams activity. */
+  from_teams: number;
   created_at: string;
   suspect: boolean;
   own_similarity: number | null;
@@ -190,6 +210,7 @@ export interface SpeakerVoiceprints {
   is_me: boolean;
   prototype_count: number;
   unverified_count: number;
+  teams_unverified_count: number;
   suspect_count: number;
   prototypes: VoiceprintRow[];
 }
@@ -266,6 +287,8 @@ export async function verifyVoiceprint(args: VerifyVoiceprintArgs): Promise<bool
 
 export interface VerifySpeakerArgs {
   speakerId: string;
+  /** Verify only the speaker's Teams voiceprints. */
+  teamsOnly?: boolean | null;
 }
 
 /** Resolves to the number of prototypes marked verified. */
@@ -415,6 +438,8 @@ export interface SetDiarizationClusteringSettingsArgs {
   clusterer?: string | null;
   finalReclusterEnabled?: boolean | null;
   finalRelabelAll?: boolean | null;
+  /** Observe the Teams call window during recordings (Windows only). */
+  teamsSpeakerNames?: boolean | null;
 }
 
 export async function setDiarizationClusteringSettings(

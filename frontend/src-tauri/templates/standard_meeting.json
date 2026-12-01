@@ -20,8 +20,13 @@
     },
     {
       "title": "Discussion Highlights",
-      "instruction": "Summarize the main topics of discussion, key arguments, and important insights.",
+      "instruction": "Cover every substantive topic in its own bullet or short sub-section: what was discussed, the key arguments and who held which position, the concrete numbers and examples given, and where it ended (agreed, proposed, open). Long meetings deserve a long, detailed section; do not compress several topics into one line.",
       "format": "paragraph"
+    },
+    {
+      "title": "Open Questions and Proposals",
+      "instruction": "List proposals that were not agreed, disputed points and questions left open, each with who raised it.",
+      "format": "list"
     }
   ]
 }

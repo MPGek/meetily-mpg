@@ -6,7 +6,7 @@ use std::{
     path::Path,
     process::{Command, Stdio},
 };
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
 pub struct AudioInput {
     pub data: Arc<Vec<f32>>,
@@ -131,9 +131,183 @@ pub const AAC_OUTPUT_ARGS: [&str; 10] = [
     "mp4",
 ];
 
-/// Output arguments of a recording checkpoint: lossless 24-bit FLAC (s32), so
-/// the saved file is lossy-encoded once, when the checkpoints are merged.
+/// Output arguments of the encoder that streams a recording to disk while it
+/// is recorded: the codec settings of `AAC_OUTPUT_ARGS` in fragmented MP4, so
+/// the file stays readable up to its last fragment if the app dies.
+/// `+faststart` needs a finished file and is applied by the stop-time remux.
+/// Without `-flush_packets 1` ffmpeg keeps fragments in memory until it exits.
+pub const AAC_STREAM_ARGS: [&str; 14] = [
+    "-c:a",
+    "aac",
+    "-q:a",
+    AAC_VBR_QUALITY,
+    "-profile:a",
+    AAC_PROFILE,
+    "-movflags",
+    "+empty_moov+default_base_moof",
+    "-frag_duration",
+    "2000000", // 2 s fragments: the most a crash can lose
+    "-flush_packets",
+    "1",
+    "-f",
+    "mp4",
+];
+
+/// Longest a single write to the streaming encoder may block before the
+/// encoder is considered hung and is killed.
+pub const STREAM_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Encoder delay of ffmpeg's native AAC encoder. A fragmented MP4 keeps it at
+/// the start of the file; the remux drops it with an edit list.
+pub const AAC_PRIMING_FRAMES: u32 = 1024;
+
+/// Output arguments of a recording checkpoint: lossless 24-bit FLAC (s32).
+/// Only folders written by earlier versions hold these; tests recreate them.
+#[cfg(test)]
 const FLAC_CHECKPOINT_ARGS: [&str; 6] = ["-c:a", "flac", "-sample_fmt", "s32", "-f", "flac"];
+
+/// Hide the console window ffmpeg would otherwise open on Windows.
+pub(crate) fn hide_console_window(command: &mut Command) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = command;
+}
+
+/// Replace non-finite samples (NaN / ±Inf) with silence. The native AAC
+/// encoder aborts the whole encode on "(near) NaN/+-Inf" input, so they must
+/// never reach it. Returns how many samples were replaced.
+pub(crate) fn sanitize_non_finite(data: &mut [f32]) -> usize {
+    let mut replaced = 0;
+    for sample in data.iter_mut().filter(|s| !s.is_finite()) {
+        *sample = 0.0;
+        replaced += 1;
+    }
+    replaced
+}
+
+/// Remux the stream files named in an ffmpeg concat `list_file` into a
+/// regular MP4 at `output` without re-encoding. The negative input offset of
+/// exactly the AAC priming makes the muxer write an edit list that skips it,
+/// so the file starts at the first recorded sample. It applies once, to the
+/// concatenated input: a later stream file (after an encoder restart) keeps
+/// its own priming, one AAC frame.
+pub fn remux_streams(list_file: &Path, output: &Path) -> anyhow::Result<()> {
+    let ffmpeg_path = find_ffmpeg_path().ok_or_else(|| {
+        anyhow::anyhow!("FFmpeg not found. Please install FFmpeg to finalize recordings.")
+    })?;
+    let priming_secs = format!("-{:.9}", AAC_PRIMING_FRAMES as f64 / 48_000.0);
+
+    let mut command = Command::new(ffmpeg_path);
+    command
+        .args(["-itsoffset", &priming_secs, "-f", "concat", "-safe", "0", "-i"])
+        .arg(list_file)
+        .args(["-c", "copy", "-movflags", "+faststart", "-f", "mp4", "-y"])
+        .arg(output)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    hide_console_window(&mut command);
+
+    let result = run_ffmpeg_with_timeout(command, None, MERGE_TIMEOUT)?;
+    if !result.status.success() {
+        return Err(anyhow::anyhow!(
+            "FFmpeg remux failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        ));
+    }
+    if !output.exists() {
+        return Err(anyhow::anyhow!(
+            "Remuxed audio file was not created: {}",
+            output.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Probe the duration (seconds) of a media file using the bundled ffprobe
+/// (with an ffmpeg `-i` Duration parse as fallback). Never fail the caller:
+/// logs and returns None on any error, timeout, or unparseable output.
+pub(crate) fn probe_audio_duration(file: &Path) -> Option<f64> {
+    const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    let ffmpeg_path = find_ffmpeg_path()?;
+    let ffprobe_path = {
+        let name = if cfg!(target_os = "windows") {
+            "ffprobe.exe"
+        } else {
+            "ffprobe"
+        };
+        ffmpeg_path.with_file_name(name)
+    };
+
+    if ffprobe_path.exists() {
+        let mut command = Command::new(&ffprobe_path);
+        command
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                file.to_str().unwrap_or(""),
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        hide_console_window(&mut command);
+        if let Ok(output) = run_ffmpeg_with_timeout(command, None, PROBE_TIMEOUT) {
+            if output.status.success() {
+                if let Ok(s) = String::from_utf8(output.stdout) {
+                    if let Ok(parsed) = s.trim().parse::<f64>() {
+                        if parsed.is_finite() && parsed > 0.0 {
+                            return Some(parsed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: parse "Duration: HH:MM:SS.xx" from `ffmpeg -i <file>` stderr.
+    let mut command = Command::new(&ffmpeg_path);
+    command
+        .args(["-i", file.to_str().unwrap_or("")])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    hide_console_window(&mut command);
+    if let Ok(output) = run_ffmpeg_with_timeout(command, None, PROBE_TIMEOUT) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for line in stderr.lines() {
+            if let Some(idx) = line.find("Duration: ") {
+                let rest = &line[idx + "Duration: ".len()..];
+                let duration_str = rest.split(',').next().unwrap_or("").trim();
+                let parts: Vec<&str> = duration_str.split(':').collect();
+                if parts.len() == 3 {
+                    if let (Ok(h), Ok(m), Ok(s)) = (
+                        parts[0].parse::<f64>(),
+                        parts[1].parse::<f64>(),
+                        parts[2].parse::<f64>(),
+                    ) {
+                        let total = h * 3600.0 + m * 60.0 + s;
+                        if total.is_finite() && total > 0.0 {
+                            return Some(total);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    warn!(
+        "Failed to probe audio duration for {} (probe failures never fail the save)",
+        file.display()
+    );
+    None
+}
 
 pub fn encode_single_audio(
     data: &[f32],
@@ -145,6 +319,7 @@ pub fn encode_single_audio(
 }
 
 /// Encode one recording checkpoint losslessly (see `FLAC_CHECKPOINT_ARGS`).
+#[cfg(test)]
 pub fn encode_checkpoint_flac(
     data: &[f32],
     sample_rate: u32,
@@ -173,19 +348,8 @@ fn encode_pcm(
         return Err(anyhow::anyhow!("No audio data provided for encoding"));
     }
 
-    // Sanitize non-finite samples (NaN / ±Inf) to silence before handing the
-    // PCM to FFmpeg. The native AAC encoder aborts the whole encode on
-    // "(near) NaN/+-Inf" input; a single bad checkpoint must never kill a save.
-    let mut replaced = 0usize;
-    let mut sanitized: Vec<f32> = Vec::with_capacity(data.len());
-    for &sample in data {
-        if !sample.is_finite() {
-            sanitized.push(0.0);
-            replaced += 1;
-        } else {
-            sanitized.push(sample);
-        }
-    }
+    let mut sanitized = data.to_vec();
+    let replaced = sanitize_non_finite(&mut sanitized);
     if replaced > 0 {
         debug!(
             "Sanitized {} non-finite audio sample(s) to 0.0 before encoding",
@@ -216,14 +380,7 @@ fn encode_pcm(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-
-    // Hide console window on Windows to prevent CMD popup during recording
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    hide_console_window(&mut command);
 
     debug!("FFmpeg command: {:?}", command);
 
@@ -275,17 +432,18 @@ mod tests {
 
     #[test]
     fn test_sanitize_replaces_non_finite_samples() {
-        let data: Vec<f32> = vec![0.5, f32::NAN, -1.0, f32::INFINITY, f32::NEG_INFINITY, 0.25];
-        let replaced = data.iter().filter(|s| !s.is_finite()).count();
-        assert_eq!(replaced, 3);
+        let mut data: Vec<f32> = vec![0.5, f32::NAN, -1.0, f32::INFINITY, f32::NEG_INFINITY, 0.25];
+        assert_eq!(sanitize_non_finite(&mut data), 3);
+        assert_eq!(data, vec![0.5, 0.0, -1.0, 0.0, 0.0, 0.25]);
+    }
 
-        let mut sanitized: Vec<f32> = Vec::with_capacity(data.len());
-        for &sample in &data {
-            sanitized.push(if sample.is_finite() { sample } else { 0.0 });
-        }
-
-        assert_eq!(sanitized, vec![0.5, 0.0, -1.0, 0.0, 0.0, 0.25]);
-        assert!(sanitized.iter().all(|s| s.is_finite()));
+    #[test]
+    fn test_stream_args_share_the_saved_file_codec_settings() {
+        // Codec, quality and profile must match the saved-file arguments so the
+        // bitrate requirement holds for the streamed recording too.
+        assert_eq!(AAC_STREAM_ARGS[..6], AAC_OUTPUT_ARGS[..6]);
+        assert!(!AAC_STREAM_ARGS.contains(&"+faststart"));
+        assert!(AAC_STREAM_ARGS.contains(&"-flush_packets"));
     }
 
     #[test]

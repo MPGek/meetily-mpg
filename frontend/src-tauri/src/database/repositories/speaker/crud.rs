@@ -12,7 +12,7 @@ impl SpeakerRepository {
     /// List all registry speakers ordered by name (for the editor dropdown).
     pub async fn list_speakers(pool: &SqlitePool) -> Result<Vec<Speaker>, SqlxError> {
         sqlx::query_as::<_, Speaker>(
-            "SELECT id, name, is_me, created_at, updated_at FROM speakers ORDER BY name COLLATE NOCASE ASC",
+            "SELECT id, name, is_me, created_at, updated_at, is_room FROM speakers ORDER BY name COLLATE NOCASE ASC",
         )
         .fetch_all(pool)
         .await
@@ -21,7 +21,7 @@ impl SpeakerRepository {
     /// Fetch a single speaker by id.
     pub async fn get_speaker(pool: &SqlitePool, id: &str) -> Result<Option<Speaker>, SqlxError> {
         sqlx::query_as::<_, Speaker>(
-            "SELECT id, name, is_me, created_at, updated_at FROM speakers WHERE id = ?",
+            "SELECT id, name, is_me, created_at, updated_at, is_room FROM speakers WHERE id = ?",
         )
         .bind(id)
         .fetch_optional(pool)
@@ -72,7 +72,7 @@ impl SpeakerRepository {
     /// Case-insensitive name lookup.
     pub async fn find_by_name(pool: &SqlitePool, name: &str) -> Result<Option<Speaker>, SqlxError> {
         sqlx::query_as::<_, Speaker>(
-            "SELECT id, name, is_me, created_at, updated_at FROM speakers WHERE name = ? COLLATE NOCASE LIMIT 1",
+            "SELECT id, name, is_me, created_at, updated_at, is_room FROM speakers WHERE name = ? COLLATE NOCASE LIMIT 1",
         )
         .bind(name)
         .fetch_optional(pool)
@@ -98,6 +98,51 @@ impl SpeakerRepository {
             .execute(pool)
             .await?;
         Ok(rows.rows_affected() > 0)
+    }
+
+    /// Delete a speaker from the registry (design D1): demote its user/teams
+    /// bindings to auto and clear transcript references (no FK reaches them),
+    /// then `replace_speaker` → None unbinds every cluster, drops prototypes and
+    /// re-matches; the row delete cascades expected-speaker entries. Each step
+    /// is idempotent, so a retry after a partial failure finishes the job.
+    /// Returns false when the speaker does not exist.
+    pub async fn delete_speaker(pool: &SqlitePool, speaker_id: &str) -> Result<bool, SqlxError> {
+        let mut tx = pool.begin().await?;
+        sqlx::query("UPDATE meeting_speakers SET matched_by = 'auto' WHERE speaker_id = ?")
+            .bind(speaker_id)
+            .execute(&mut *tx)
+            .await?;
+        for sql in [
+            "UPDATE transcripts SET speaker_override_id = NULL WHERE speaker_override_id = ?",
+            "UPDATE transcripts SET speaker_teams_id = NULL, speaker_teams_score = NULL WHERE speaker_teams_id = ?",
+            "UPDATE transcripts SET speaker_auto_id = NULL, speaker_auto_score = NULL WHERE speaker_auto_id = ?",
+        ] {
+            sqlx::query(sql).bind(speaker_id).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Self::replace_speaker(pool, speaker_id, None).await?;
+        let rows = sqlx::query("DELETE FROM speakers WHERE id = ?")
+            .bind(speaker_id)
+            .execute(pool)
+            .await?;
+        Ok(rows.rows_affected() > 0)
+    }
+
+    /// Mark or unmark a speaker as a meeting-room account
+    /// (teams-speaker-turns D5). Returns false when the speaker does not exist.
+    pub async fn set_speaker_room(pool: &SqlitePool, speaker_id: &str, is_room: bool) -> Result<bool, SqlxError> {
+        let rows = sqlx::query("UPDATE speakers SET is_room = ?, updated_at = ? WHERE id = ?")
+            .bind(is_room)
+            .bind(Utc::now())
+            .bind(speaker_id)
+            .execute(pool)
+            .await?;
+        Ok(rows.rows_affected() > 0)
+    }
+
+    /// Names of the speakers marked as meeting rooms.
+    pub async fn room_speaker_names(pool: &SqlitePool) -> Result<Vec<String>, SqlxError> {
+        sqlx::query_scalar("SELECT name FROM speakers WHERE is_room = 1").fetch_all(pool).await
     }
 
     // ===== Expected speakers =====
@@ -166,6 +211,81 @@ mod tests {
 
         let list = SpeakerRepository::list_speakers(&pool).await.unwrap();
         assert_eq!(list.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn delete_speaker_unbinds_meetings_and_drops_prototypes() {
+        let pool = setup_pool().await;
+        insert_meeting(&pool, "m1").await;
+        let a = SpeakerRepository::find_or_create_by_name(&pool, "Piskun").await.unwrap();
+        let bob = SpeakerRepository::find_or_create_by_name(&pool, "Bob").await.unwrap();
+        // Three clusters with the same voice: 00 auto-bound and 01 user-bound to
+        // Piskun, 02 user-bound to Bob; both speakers enrolled from it.
+        for cluster in ["SPEAKER_00", "SPEAKER_01", "SPEAKER_02"] {
+            let e = emb(&[0.1; 4]);
+            SpeakerRepository::write_cluster_cache(
+                &pool,
+                "m1",
+                cluster,
+                "mic",
+                &e,
+                &[Exemplar { embedding: e.clone(), duration_secs: 1.0, start_secs: Some(1.0), end_secs: Some(2.0) }],
+                SPEAKER_EMBEDDING_MODEL,
+            )
+            .await
+            .unwrap();
+        }
+        SpeakerRepository::set_auto_binding_if_unbound(&pool, "m1", "SPEAKER_00", &a.id, 0.9).await.unwrap();
+        SpeakerRepository::set_user_binding(&pool, "m1", "SPEAKER_01", &a.id).await.unwrap();
+        SpeakerRepository::set_user_binding(&pool, "m1", "SPEAKER_02", &bob.id).await.unwrap();
+        SpeakerRepository::enroll_cluster(&pool, "m1", "SPEAKER_00", &a.id).await.unwrap();
+        SpeakerRepository::enroll_cluster(&pool, "m1", "SPEAKER_02", &bob.id).await.unwrap();
+        // A Teams-bound cluster with no cached centroid stays anonymous.
+        sqlx::query("INSERT INTO meeting_speakers (meeting_id, cluster_label, speaker_id, matched_by) VALUES ('m1', 'SPEAKER_03', ?, 'teams')")
+            .bind(&a.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (t, col) in [("t1", "speaker_override_id"), ("t2", "speaker_teams_id"), ("t3", "speaker_auto_id")] {
+            insert_transcript(&pool, t, "m1", "SPEAKER_00").await;
+            sqlx::query(&format!("UPDATE transcripts SET {col} = ? WHERE id = ?"))
+                .bind(&a.id)
+                .bind(t)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        SpeakerRepository::set_expected_speakers(&pool, "m1", &[a.id.clone()]).await.unwrap();
+
+        assert!(SpeakerRepository::delete_speaker(&pool, &a.id).await.unwrap());
+
+        assert!(SpeakerRepository::get_speaker(&pool, &a.id).await.unwrap().is_none());
+        let prototypes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM speaker_embeddings WHERE speaker_id = ?")
+            .bind(&a.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(prototypes, 0);
+        let rows = SpeakerRepository::get_meeting_speakers(&pool, "m1").await.unwrap();
+        let binding = |label: &str| {
+            let r = rows.iter().find(|r| r.cluster_label == label).unwrap();
+            (r.speaker_id.clone(), r.matched_by.clone())
+        };
+        assert_eq!(binding("SPEAKER_00").0.as_deref(), Some(bob.id.as_str()), "auto cluster re-matched");
+        assert_eq!(binding("SPEAKER_01").0.as_deref(), Some(bob.id.as_str()), "user cluster re-matched too");
+        assert_eq!(binding("SPEAKER_02"), (Some(bob.id.clone()), Some("user".to_string())), "other bindings untouched");
+        let (sp03, by03) = binding("SPEAKER_03");
+        assert!(sp03.is_none() && !matches!(by03.as_deref(), Some("user" | "teams")), "no provenance left for a gone person");
+        let refs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM transcripts WHERE ? IN (speaker_override_id, speaker_teams_id, speaker_auto_id)",
+        )
+        .bind(&a.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(refs, 0, "no transcript row points at the deleted speaker");
+        assert!(SpeakerRepository::get_expected_speakers(&pool, "m1").await.unwrap().is_empty());
+        assert!(!SpeakerRepository::delete_speaker(&pool, &a.id).await.unwrap());
     }
 
     #[tokio::test]

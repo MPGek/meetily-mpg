@@ -56,6 +56,10 @@ pub struct Transcript {
     /// Recognition match score for auto-matched names (0..1).
     #[sqlx(default)]
     pub speaker_match_score: Option<f64>,
+    /// Participants Teams showed speaking together over this row, when two
+    /// or more (teams-speaker-turns D4).
+    #[sqlx(default)]
+    pub speaker_teams_count: Option<i64>,
     /// JSON-encoded token array with per-token timestamps (Whisper word-level).
     /// When present, diarization refines assignment to token granularity and
     /// splits cross-speaker segments into N rows.
@@ -167,6 +171,11 @@ pub struct Speaker {
     pub is_me: bool,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
+    /// A meeting-room account: several people behind one Teams tile, named by
+    /// voiceprint rather than by the account (teams-speaker-turns D5).
+    #[sqlx(default)]
+    #[serde(default)]
+    pub is_room: bool,
 }
 
 /// Voiceprint row. One table, two owners: an enrolled prototype

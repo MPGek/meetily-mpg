@@ -669,7 +669,7 @@ impl OnlineDiarizationProcessor {
                                 } else {
                                     None
                                 };
-                                let turn_event = SpeakerTurn {
+                                let mut turn_event = SpeakerTurn {
                                     start_time: channel.mapper.to_abs(turn_start as f64),
                                     end_time: channel.mapper.to_abs(turn_end as f64),
                                     speaker: turn_label,
@@ -678,6 +678,11 @@ impl OnlineDiarizationProcessor {
                                     matched_by,
                                     match_score: recognition.as_ref().map(|r| r.2),
                                 };
+                                // Teams names a system turn the user has not
+                                // bound (teams-ui-speaker-names D10).
+                                if bound_speaker.is_none() && source_device == "System" {
+                                    apply_teams_name(&mut turn_event, super::super::engine::live_teams_activity());
+                                }
                                 // Publish to the live diarization registry so the
                                 // reconcile stage can attribute words live
                                 // (live-word-level-diarization D3). Unconditional
@@ -1026,6 +1031,91 @@ fn labelled_spans(segments: &[SpeakerSegment], prefix: &str) -> Vec<(f64, f64, S
             )
         })
         .collect()
+}
+
+/// Name a live turn after the Teams participant speaking alone over it, if
+/// any, replacing whatever automatic name it carries. The share of the
+/// observed part of the turn they cover becomes the score.
+fn apply_teams_name(
+    turn: &mut SpeakerTurn,
+    activity: Option<Arc<std::sync::Mutex<crate::audio::meeting_ui::teams::activity::TeamsActivity>>>,
+) {
+    let Some(activity) = activity else { return };
+    let Ok(activity) = activity.lock() else { return };
+    if let Some((name, share)) = activity.timeline().sole_speaker(turn.start_time, turn.end_time) {
+        if activity.is_room(&name) {
+            return;
+        }
+        turn.display_name = Some(name);
+        turn.matched_by = Some("teams".to_string());
+        turn.match_score = Some(share as f32);
+    }
+}
+
+#[cfg(test)]
+mod teams_naming_tests {
+    use super::*;
+    use crate::audio::diarization::config::TEAMS_DISPLAY_LAG_S as LAG;
+    use crate::audio::meeting_ui::teams::activity::TeamsActivity;
+
+    /// 40 s of ticks; `speaking(t)` says which tiles show the indicator at t.
+    fn activity(speaking: impl Fn(f64) -> (bool, bool)) -> Arc<std::sync::Mutex<TeamsActivity>> {
+        let mut a = TeamsActivity::new();
+        for i in 0..160 {
+            let t = i as f64 * 0.25;
+            let (alex, ivan) = speaking(t);
+            a.push(t, vec![("Alexander".into(), true, alex), ("Ivan".into(), true, ivan)]);
+        }
+        Arc::new(std::sync::Mutex::new(a))
+    }
+
+    fn voiceprint_turn() -> SpeakerTurn {
+        SpeakerTurn {
+            start_time: 20.0,
+            end_time: 28.0,
+            speaker: "SPEAKER_30".into(),
+            source_device: "System".into(),
+            display_name: Some("Alex".into()),
+            matched_by: Some("auto".into()),
+            match_score: Some(0.84),
+        }
+    }
+
+    #[test]
+    fn a_sole_teams_speaker_replaces_the_voiceprint_name() {
+        // Alexander speaks early, Ivan from 20 s (+lag) on.
+        let act = activity(|t| (t < 10.0, t >= 20.0 + LAG));
+        let mut turn = voiceprint_turn();
+        apply_teams_name(&mut turn, Some(act));
+        assert_eq!(turn.display_name.as_deref(), Some("Ivan"));
+        assert_eq!(turn.matched_by.as_deref(), Some("teams"));
+    }
+
+    #[test]
+    fn two_speaking_tiles_leave_the_name_unchanged() {
+        let act = activity(|t| (t >= 20.0 + LAG, t >= 20.0 + LAG || t < 5.0));
+        let mut turn = voiceprint_turn();
+        apply_teams_name(&mut turn, Some(act));
+        assert_eq!(turn.display_name.as_deref(), Some("Alex"));
+        assert_eq!(turn.matched_by.as_deref(), Some("auto"));
+    }
+
+    #[test]
+    fn a_meeting_room_keeps_the_voiceprint_name_live() {
+        let act = activity(|t| (t < 10.0, t >= 20.0 + LAG));
+        act.lock().unwrap().set_rooms(["ivan".to_string()]);
+        let mut turn = voiceprint_turn();
+        apply_teams_name(&mut turn, Some(act));
+        assert_eq!(turn.display_name.as_deref(), Some("Alex"));
+        assert_eq!(turn.matched_by.as_deref(), Some("auto"));
+    }
+
+    #[test]
+    fn no_observer_leaves_the_name_unchanged() {
+        let mut turn = voiceprint_turn();
+        apply_teams_name(&mut turn, None);
+        assert_eq!(turn.display_name.as_deref(), Some("Alex"));
+    }
 }
 
 #[cfg(test)]

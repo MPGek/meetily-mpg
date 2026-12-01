@@ -175,6 +175,10 @@ if errorlevel 1 (
 echo ✅ CUDA runtime libraries copied
 echo.
 
+REM Local exe builds only: incremental release cuts the ~4 min meetily crate rebuild
+REM after small edits (slightly less optimised code; CI/installer builds unaffected).
+set "CARGO_PROFILE_RELEASE_INCREMENTAL=true"
+
 REM Build using tauri with --no-bundle to skip MSI/NSIS packaging
 echo.
 echo 📦 Building Meetily executable (no installer)...

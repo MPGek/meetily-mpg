@@ -16,6 +16,8 @@ import { Pause, Play } from "lucide-react";
 import { TranscriptSegmentData, LiveTranscriptBlock, LiveBlockPart } from "@/types";
 import { liveAssignmentCalls } from "@/lib/live-speaker-labels";
 import { sourceSideLayout } from "@/lib/source-side-layout";
+import { formatSpeakerId } from "@/lib/transcript-formatting";
+import { setSpeakerRoom } from "@/lib/ipc/speakers";
 
 export interface VirtualizedTranscriptViewProps {
     /** Transcript segments to display */
@@ -56,6 +58,8 @@ export interface VirtualizedTranscriptViewProps {
 
     // Meeting ID for speaker registry operations
     meetingId?: string;
+    /** Reload the meeting's transcript after a change that renames many rows. */
+    onSpeakersChanged?: () => Promise<void>;
 
     // Audio playback from a segment's start time (meeting details page)
     onPlayFrom?: (startTime: number) => void;
@@ -100,16 +104,6 @@ function getSpeakerColor(speaker: string): string {
     return SPEAKER_COLORS[idx % SPEAKER_COLORS.length];
 }
 
-function formatSpeakerId(speaker: string): string {
-    if (speaker === "SystemAudio") return "System Audio";
-    if (speaker.startsWith("MIC_SPEAKER_")) {
-        const idx = parseInt(speaker.replace("MIC_SPEAKER_", ""), 10);
-        return `Mic Speaker ${idx + 1}`;
-    }
-    const idx = parseInt(speaker.replace("SPEAKER_", ""), 10);
-    return isNaN(idx) ? speaker : `Speaker ${idx + 1}`;
-}
-
 /**
  * Resolve the display text for a speaker identity. Auto-matched names render
  * with an `(auto)` suffix and the similarity as a percentage (trustworthy at a
@@ -125,6 +119,8 @@ function formatSpeakerDisplay(
         const pct = matchScore !== undefined ? `${Math.round(matchScore * 100)}%` : '';
         return `${baseName} (auto)${pct ? ` ${pct}` : ''}`;
     }
+    // Named from the Teams call window (teams-ui-speaker-names).
+    if (matchedBy === 'teams') return `${baseName} (Teams)`;
     return baseName;
 }
 
@@ -142,6 +138,8 @@ function SpeakerLabel({
     endTime,
     matchedBy,
     matchScore,
+    teamsCount,
+    onSpeakersChanged,
     subRow,
     parts,
 }: {
@@ -155,6 +153,9 @@ function SpeakerLabel({
     endTime?: number;
     matchedBy?: string;
     matchScore?: number;
+    /** Participants Teams showed speaking together over this block (2+). */
+    teamsCount?: number;
+    onSpeakersChanged?: () => Promise<void>;
     /** A sub-row of a live-split block: single-block edits touch only it. */
     subRow?: boolean;
     /** Live: the clusters this label was merged from; edits reach each of them. */
@@ -162,7 +163,7 @@ function SpeakerLabel({
 }) {
     const [open, setOpen] = useState(false);
     const [query, setQuery] = useState("");
-    const [registrySpeakers, setRegistrySpeakers] = useState<Array<{ id: string; name: string }>>([]);
+    const [registrySpeakers, setRegistrySpeakers] = useState<Array<{ id: string; name: string; is_room?: boolean }>>([]);
     const [loading, setLoading] = useState(false);
     const [scopeAll, setScopeAll] = useState(false);
 
@@ -196,6 +197,8 @@ function SpeakerLabel({
     };
 
     const displayName = formatSpeakerDisplay(label || formatSpeakerId(speaker), matchedBy, matchScore);
+    // Voiceprint and Teams names are both automatic and can be confirmed.
+    const canConfirm = matchedBy === 'auto' || matchedBy === 'teams';
 
     // Load registry speakers when popover opens
     useEffect(() => {
@@ -229,7 +232,7 @@ function SpeakerLabel({
             // a confirmation, not a silent no-op: mark it user-owned and clear
             // the `(auto)` suffix. Offline persists via the confirm command;
             // live records the binding so it persists as a user binding at stop.
-            const isConfirm = matchedBy === 'auto' && label !== undefined && sp.name === label;
+            const isConfirm = canConfirm && label !== undefined && sp.name === label;
             if (meetingId) {
                 if (isConfirm) {
                     await recordingService.confirmBlockSpeaker(transcriptId ?? '', scopeAll);
@@ -275,6 +278,25 @@ function SpeakerLabel({
         } catch (error) {
             console.error("Failed to confirm speaker:", error);
             toast.error("Failed to confirm speaker");
+        }
+    };
+
+    // The registry speaker this block shows, for the meeting-room toggle.
+    const shownSpeaker = label ? registrySpeakers.find((s) => s.name.toLowerCase() === label.toLowerCase()) : undefined;
+
+    // Mark the shown Teams account as a meeting room (teams-speaker-turns
+    // D5): the backend re-derives this meeting's names, then we reload.
+    const handleRoom = async (isRoom: boolean) => {
+        if (!shownSpeaker || !meetingId) return;
+        try {
+            await setSpeakerRoom({ speakerId: shownSpeaker.id, isRoom, meetingId });
+            setRegistrySpeakers((prev) => prev.map((s) => (s.id === shownSpeaker.id ? { ...s, is_room: isRoom } : s)));
+            setOpen(false);
+            await onSpeakersChanged?.();
+            toast.success(isRoom ? `${shownSpeaker.name} marked as a meeting room` : `${shownSpeaker.name} is no longer a meeting room`);
+        } catch (error) {
+            console.error("Failed to change the meeting-room mark:", error);
+            toast.error("Failed to change the meeting-room mark");
         }
     };
 
@@ -347,7 +369,15 @@ function SpeakerLabel({
                     >
                         {displayName}
                     </span>
-                    {matchedBy === 'auto' && (
+                    {teamsCount !== undefined && teamsCount >= 2 && (
+                        <span
+                            className="text-[10px] px-1 rounded bg-gray-100 text-gray-500 shrink-0"
+                            title={`Teams showed ${teamsCount} people speaking`}
+                        >
+                            ×{teamsCount}
+                        </span>
+                    )}
+                    {canConfirm && (
                         <button
                             type="button"
                             onClick={(e) => { e.stopPropagation(); handleConfirm(); }}
@@ -414,6 +444,21 @@ function SpeakerLabel({
                         Apply to all blocks of this speaker
                     </label>
                 </div>
+                {meetingId && shownSpeaker && (matchedBy === 'teams' || shownSpeaker.is_room) && (
+                    <div className="border-t px-3 py-2">
+                        <label
+                            className="flex items-center gap-1.5 text-xs text-gray-600 cursor-pointer"
+                            title="Several people speak from this Teams account: name its speech by voice"
+                        >
+                            <input
+                                type="checkbox"
+                                checked={!!shownSpeaker.is_room}
+                                onChange={(e) => handleRoom(e.target.checked)}
+                            />
+                            Meeting room (several people)
+                        </label>
+                    </div>
+                )}
             </PopoverContent>
         </Popover>
     );
@@ -446,9 +491,11 @@ const TranscriptSegment = memo(function TranscriptSegment({
     speaker_label,
     speaker_matched_by,
     speaker_match_score,
+    speaker_teams_count,
     hasAudioTime,
     onUpdateSpeakerLabel,
     meetingId,
+    onSpeakersChanged,
     onPlayFrom,
     isActive,
     isAudioPlaying,
@@ -467,6 +514,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
     speaker_label?: string;
     speaker_matched_by?: string;
     speaker_match_score?: number;
+    speaker_teams_count?: number;
     hasAudioTime?: boolean;
     onUpdateSpeakerLabel?: (
         speaker: string,
@@ -477,6 +525,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
         subRow?: boolean
     ) => Promise<void>;
     meetingId?: string;
+    onSpeakersChanged?: () => Promise<void>;
     onPlayFrom?: (startTime: number) => void;
     isActive?: boolean;
     isAudioPlaying?: boolean;
@@ -650,6 +699,8 @@ const TranscriptSegment = memo(function TranscriptSegment({
                                     endTime={endTime}
                                     matchedBy={speaker_matched_by}
                                     matchScore={speaker_match_score}
+                                    teamsCount={speaker_teams_count}
+                                    onSpeakersChanged={onSpeakersChanged}
                                     parts={speaker_parts}
                                 />
                             </div>
@@ -705,6 +756,8 @@ const TranscriptSegment = memo(function TranscriptSegment({
                                     endTime={endTime}
                                     matchedBy={speaker_matched_by}
                                     matchScore={speaker_match_score}
+                                    teamsCount={speaker_teams_count}
+                                    onSpeakersChanged={onSpeakersChanged}
                                     parts={speaker_parts}
                                 />
                             </div>
@@ -739,6 +792,8 @@ const TranscriptSegment = memo(function TranscriptSegment({
                                     endTime={endTime}
                                     matchedBy={speaker_matched_by}
                                     matchScore={speaker_match_score}
+                                    teamsCount={speaker_teams_count}
+                                    onSpeakersChanged={onSpeakersChanged}
                                     parts={speaker_parts}
                                 />
                             <span
@@ -797,6 +852,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     onLoadMore,
     onUpdateSpeakerLabel,
     meetingId,
+    onSpeakersChanged,
     onPlayFrom,
     isAudioPlaying = false,
     activeSegmentId = null,
@@ -979,6 +1035,8 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         speaker_parts={segment.speaker_parts}
                                         speaker_matched_by={segment.speaker_matched_by}
                                         speaker_match_score={segment.speaker_match_score}
+                                        speaker_teams_count={segment.speaker_teams_count}
+                                        onSpeakersChanged={onSpeakersChanged}
                                         hasAudioTime={segment.hasAudioTime ?? false}
                                         onUpdateSpeakerLabel={onUpdateSpeakerLabel}
                                         meetingId={meetingId}
@@ -1049,6 +1107,8 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         speaker_parts={segment.speaker_parts}
                                         speaker_matched_by={segment.speaker_matched_by}
                                         speaker_match_score={segment.speaker_match_score}
+                                        speaker_teams_count={segment.speaker_teams_count}
+                                        onSpeakersChanged={onSpeakersChanged}
                                         hasAudioTime={segment.hasAudioTime ?? false}
                                         onUpdateSpeakerLabel={onUpdateSpeakerLabel}
                                         meetingId={meetingId}
