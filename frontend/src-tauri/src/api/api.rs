@@ -1349,22 +1349,49 @@ pub async fn debug_backend_connection<R: Runtime>(app: AppHandle<R>) -> Result<S
     }
 }
 
+fn parse_external_url(raw: &str) -> Result<url::Url, String> {
+    let url = url::Url::parse(raw).map_err(|_| "Invalid external URL".to_string())?;
+    if url.scheme() != "https" || url.host_str().is_none() {
+        return Err("Only HTTPS external URLs are allowed".to_string());
+    }
+    Ok(url)
+}
+
 #[tauri::command]
 pub async fn open_external_url(url: String) -> Result<(), String> {
     use std::process::Command;
 
-    let result = if cfg!(target_os = "windows") {
-        Command::new("cmd").args(["/C", "start", &url]).output()
+    let url = parse_external_url(&url)?;
+    // Not `cmd /C start`: cmd would split the URL at `&` and run the rest as a command.
+    let program = if cfg!(target_os = "windows") {
+        "explorer"
     } else if cfg!(target_os = "macos") {
-        Command::new("open").arg(&url).output()
+        "open"
     } else {
-        // Linux and other Unix-like systems
-        Command::new("xdg-open").arg(&url).output()
+        "xdg-open"
     };
+    // spawn, not output: a launcher may wait for the browser.
+    Command::new(program)
+        .arg(url.as_str())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed to open URL: {}", e))
+}
 
-    match result {
-        Ok(_) => Ok(()),
-        Err(e) => Err(format!("Failed to open URL: {}", e)),
+#[cfg(test)]
+mod external_url_tests {
+    use super::parse_external_url;
+
+    #[test]
+    fn external_url_keeps_https_query_and_rejects_other_schemes() {
+        let raw = "https://example.invalid/path?a=1&b=2&literal=%25PATH%25#section";
+        assert_eq!(parse_external_url(raw).unwrap().as_str(), raw);
+        for bad in [
+            "", "not a URL", "/relative", "https://", "http://example.invalid",
+            "javascript:alert(1)", "file:///C:/Windows/System32/cmd.exe",
+        ] {
+            assert!(parse_external_url(bad).is_err(), "accepted {bad:?}");
+        }
     }
 }
 
