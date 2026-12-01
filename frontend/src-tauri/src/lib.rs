@@ -393,10 +393,50 @@ pub fn get_language_preference_internal() -> Option<String> {
     LANGUAGE_PREFERENCE.lock().ok().map(|lang| lang.clone())
 }
 
+/// Logs go to stdout and to rotated files: `<app data>/com.meetily.ai/logs`
+/// (release) or `logs-dev` (debug), 5 x 10 MB. `RUST_LOG=<level>` (e.g. `debug`)
+/// overrides the default of `info` for the app and `warn` for dependencies.
+fn log_plugin<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    use tauri_plugin_log::{RotationStrategy, Target, TargetKind, TimezoneStrategy};
+
+    let dir_name = if cfg!(debug_assertions) { "logs-dev" } else { "logs" };
+    let log_dir = dirs::data_dir().map(|dir| dir.join(panic_log::APP_IDENTIFIER).join(dir_name));
+    // Stdout still matters in release: show_console attaches a console to it.
+    let mut targets = vec![Target::new(TargetKind::Stdout)];
+    // The plugin fails app setup if it cannot create its folder; launch without files instead.
+    match log_dir {
+        Some(path) if std::fs::create_dir_all(&path).is_ok() => targets.push(Target::new(
+            TargetKind::Folder { path, file_name: Some("meetily".into()) },
+        )),
+        other => eprintln!("File logging disabled; cannot create log folder {:?}", other),
+    }
+
+    let builder = tauri_plugin_log::Builder::new()
+        .targets(targets)
+        .rotation_strategy(RotationStrategy::KeepSome(5))
+        .max_file_size(10_000_000)
+        // Before format(): timezone_strategy() resets the formatter.
+        .timezone_strategy(TimezoneStrategy::UseLocal)
+        .format(|out, message, record| {
+            out.finish(format_args!(
+                "[{}][{}][{}] {}",
+                chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
+                record.level(),
+                record.target(),
+                message
+            ))
+        });
+    match std::env::var("RUST_LOG").ok().and_then(|v| v.parse::<log::LevelFilter>().ok()) {
+        Some(level) => builder.level(level),
+        None => builder
+            .level(log::LevelFilter::Warn)
+            .level_for("app_lib", log::LevelFilter::Info),
+    }
+    .build()
+}
+
 pub fn run() {
     panic_log::install();
-
-    log::set_max_level(log::LevelFilter::Info);
 
     let mut builder = tauri::Builder::default();
 
@@ -413,7 +453,9 @@ pub fn run() {
         }));
     }
 
+    // After single-instance, which must be the first plugin.
     builder
+        .plugin(log_plugin())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_dialog::init())
@@ -428,6 +470,7 @@ pub fn run() {
             tokio::sync::Mutex::new(None),
         )))
         .setup(|_app| {
+            log::info!("Starting application {}", env!("CARGO_PKG_VERSION"));
             log::info!("Application setup complete");
 
             // Initialize system tray

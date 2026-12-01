@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Must match `identifier` in `tauri.conf.json` (pinned by a unit test), so the
 /// log lands next to the DB under Tauri's `app_data_dir()`.
-const APP_IDENTIFIER: &str = "com.meetily.ai";
+pub(crate) const APP_IDENTIFIER: &str = "com.meetily.ai";
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
