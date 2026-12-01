@@ -24,7 +24,7 @@ use super::online_diarization::{DiarizationMode, OnlineDiarizationStatus};
 pub use super::recording::lifecycle::{
     start_recording_with_devices_and_meeting, start_recording_with_meeting_name,
 };
-pub use super::recording::stop::stop_recording;
+pub use super::recording::stop::{stop_recording, StopOutcome};
 
 // Re-export TranscriptUpdate for backward compatibility
 pub use super::transcription::TranscriptUpdate;

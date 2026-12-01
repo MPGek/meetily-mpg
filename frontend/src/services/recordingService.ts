@@ -28,6 +28,7 @@ import {
   type MicSwapFailedPayload,
   type RecordingState,
   type RecordingStoppedPayload,
+  type StopOutcome,
 } from '@/lib/ipc/recording';
 import {
   applyBlockSpeakerToCluster,
@@ -136,9 +137,9 @@ export class RecordingService {
   /**
    * Stop recording and save to file
    * @param savePath - Path to save audio file
-   * @returns Promise<void>
+   * @returns Which caller ran the shutdown (see StopOutcome)
    */
-  async stopRecording(savePath: string): Promise<void> {
+  async stopRecording(savePath: string): Promise<StopOutcome> {
     return stopRecording({
       args: { save_path: savePath }
     });

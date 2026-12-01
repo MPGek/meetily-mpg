@@ -43,9 +43,11 @@ export interface StopRecordingArgs {
   args: { save_path: string };
 }
 
-/** Resolves without error when no recording is active. */
-export async function stopRecording(args: StopRecordingArgs): Promise<void> {
-  return invokeTyped<void>('stop_recording', args);
+/** Only `stopped` ran the shutdown; the other outcomes did nothing. */
+export type StopOutcome = 'stopped' | 'already_stopping' | 'not_active';
+
+export async function stopRecording(args: StopRecordingArgs): Promise<StopOutcome> {
+  return invokeTyped<StopOutcome>('stop_recording', args);
 }
 
 export async function pauseRecording(): Promise<void> {

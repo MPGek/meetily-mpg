@@ -159,6 +159,11 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
         }
       });
       console.log('stop_recording command completed successfully:', result);
+      // Another stop (e.g. the tray) owns the shutdown and its post-processing.
+      if (result !== 'stopped') {
+        setIsProcessing(false);
+        return;
+      }
       setRecordingPath(savePath);
       // setShowPlayback(true);
       setIsProcessing(false);
